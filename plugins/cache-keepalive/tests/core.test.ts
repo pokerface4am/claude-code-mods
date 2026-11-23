@@ -6,6 +6,7 @@ import {
   DEFAULTS,
   describe as describeState,
   hitOf,
+  isAnswered,
   MINUTE_MS,
   parseArgs,
   pingReport,
@@ -129,9 +130,35 @@ describe('text', () => {
   test('a ping report says what the cache served', () => {
     const warm = hitOf({ input_tokens: 20, output_tokens: 1, cache_read_input_tokens: 120_000, cache_creation_input_tokens: 0 })
     expect(warm.ratio).toBeGreaterThan(0.99)
-    expect(pingReport(T, { max: 3, used: 1 }, warm)).toBe('keepalive 1/3：已续命，cache 命中 120k/120k tokens（100%）')
+    expect(pingReport(T, { max: 3, used: 1 }, warm)).toBe('keepalive 1/3：已续命，cache 命中 120k/120k tokens（100%），输出 1 tokens')
     const cold = hitOf({ input_tokens: 0, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 80_000 })
-    expect(pingReport(T, { max: 3, used: 2 }, cold)).toBe('keepalive 2/3：cache 未命中（0%），已重新写入 80k tokens')
+    expect(pingReport(T, { max: 3, used: 2 }, cold)).toBe(
+      'keepalive 2/3：cache 未命中（0%），只读到 0/80k tokens；这次请求写入 80k、未走 cache 的输入 0、输出 1 tokens',
+    )
+  })
+
+  test('a cold ping report gives the counts as they came: read, written, uncached, generated', () => {
+    // Made-up counts for a ping that read the system prompt and tools and nothing of the conversation.
+    const cold = hitOf({ input_tokens: 815_000, output_tokens: 340, cache_read_input_tokens: 30_332, cache_creation_input_tokens: 0 })
+    expect(cold).toEqual({ ratio: 30_332 / 845_332, cached: 30_332, total: 845_332, written: 0, uncached: 815_000, output: 340 })
+    expect(pingReport(T, { max: 1, used: 1 }, cold)).toBe(
+      'keepalive 1/1：cache 未命中（4%），只读到 30k/845k tokens；这次请求写入 0、未走 cache 的输入 815k、输出 340 tokens',
+    )
+    expect(pingReport(E, { max: 1, used: 1 }, cold)).toBe(
+      'keepalive 1/1: cache miss (4%), only 30k/845k tokens read from cache; this request: 0 written, 815k uncached input, 340 output',
+    )
+  })
+
+  test('a warm ping report ends with what the model generated', () => {
+    const thinking = hitOf({ input_tokens: 20, output_tokens: 1_240, cache_read_input_tokens: 120_000, cache_creation_input_tokens: 0 })
+    expect(pingReport(T, { max: 3, used: 1 }, thinking)).toBe('keepalive 1/3：已续命，cache 命中 120k/120k tokens（100%），输出 1.2k tokens')
+    expect(pingReport(E, { max: 3, used: 1 }, thinking)).toBe('keepalive 1/3: cache kept warm, 120k/120k tokens read from cache (100%), 1.2k output tokens')
+  })
+
+  test('a step is answered when the API gave a stop reason or a usage, and not when it gave neither', () => {
+    expect(isAnswered({ stopReason: 'end_turn', usage: null })).toBe(true)
+    expect(isAnswered({ stopReason: null, usage: { input_tokens: 1 } })).toBe(true)
+    expect(isAnswered({ stopReason: null, usage: null })).toBe(false)
   })
 })
 
@@ -175,9 +202,11 @@ describe('messages in English', () => {
 
   test('a ping report and an argument error', () => {
     const warm = hitOf({ input_tokens: 20, output_tokens: 1, cache_read_input_tokens: 120_000, cache_creation_input_tokens: 0 })
-    expect(pingReport(E, plan, warm)).toBe('keepalive 1/3: cache kept warm, 120k/120k tokens read from cache (100%)')
+    expect(pingReport(E, plan, warm)).toBe('keepalive 1/3: cache kept warm, 120k/120k tokens read from cache (100%), 1 output token')
     const cold = hitOf({ input_tokens: 0, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 80_000 })
-    expect(pingReport(E, { max: 3, used: 2 }, cold)).toBe('keepalive 2/3: cache miss (0%), 80k tokens written again')
+    expect(pingReport(E, { max: 3, used: 2 }, cold)).toBe(
+      'keepalive 2/3: cache miss (0%), only 0/80k tokens read from cache; this request: 80k written, 0 uncached input, 1 output',
+    )
     expect(parseArgs(E, '3h', 3)).toEqual({ kind: 'help', error: `Can't read "3h"` })
     expect(parseArgs(E, '+0', 3)).toEqual({ kind: 'help', error: '+0 does nothing' })
     expect(parseArgs(T, '3h', 3)).toEqual({ kind: 'help', error: '看不懂「3h」' })

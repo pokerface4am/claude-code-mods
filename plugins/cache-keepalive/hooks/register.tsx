@@ -7,6 +7,7 @@ import {
   describe,
   hitOf,
   IDLE_COMPACTION_KEY,
+  isAnswered,
   isIdleCompactionOn,
   MINUTE_MS,
   minutes,
@@ -105,7 +106,8 @@ async function pingOnce($: EngineInterface, rt: Runtime): Promise<void> {
     $.ui.log(pingReport(rt.t, plan, hit))
     if (hit.ratio < COLD_RATIO) {
       // The cache was gone before the ping: the TTL is shorter than the interval, or the model
-      // changed. Pinging on would re-write the whole context each time, so stop here.
+      // changed. A ping that reads nothing pays for the whole context at far more than the read
+      // price, and the next one would again, so stop here.
       await $.state.set(PLAN, null)
       $.ui.log(rt.t.coldOff(minutes(s.now - (s.lastApiAt ?? s.now))))
       return
@@ -188,10 +190,29 @@ export const register: Register = (on, rawOptions) => {
     return next(e)
   })
 
-  // The cache is refreshed when a main-thread request goes out: that moment anchors the timer.
+  // A main-thread request touches the cache only if a response to it comes back, and the anchor
+  // must never be later than the last touch: a ping timed from a request nothing answered lands
+  // on a cache that has already lapsed. So the moment the request went out becomes the anchor
+  // once a piece of the response arrives, and a request that got nothing leaves the anchor alone.
+  // A reply cut short after it began still counts: the cache was touched before the first piece.
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId === undefined) await $.state.set(LAST, await $.clock.now())
-    return yield* next(e)
+    if (e.agentId !== undefined) return yield* next(e)
+    const sentAt = await $.clock.now()
+    let isAnchored = false
+    const anchor = async () => {
+      if (isAnchored) return
+      isAnchored = true
+      await $.state.set(LAST, sentAt)
+    }
+    const stream = next(e)
+    for await (const chunk of stream) {
+      // An `engine` chunk may be a retry marker, which says a request failed, so it proves nothing.
+      if (chunk.kind !== 'engine') await anchor()
+      yield chunk
+    }
+    const r = await stream.result
+    if (isAnswered(r)) await anchor()
+    return r
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -200,7 +221,9 @@ export const register: Register = (on, rawOptions) => {
       rt.retryFrom = null
       const s = await situation($, rt)
       if (s.plan !== null && s.plan.used !== 0) await $.state.set(PLAN, { ...s.plan, used: 0 })
-      if (s.lastApiAt === null) await $.state.set(LAST, s.now)
+      // A turn none of whose requests this module saw (it loaded mid-turn) still anchors when it
+      // was answered. One that was interrupted or failed proves no request reached the cache.
+      if (s.lastApiAt === null && e.reason === 'answer') await $.state.set(LAST, s.now)
       await reschedule($, rt)
     }
     return next(e)

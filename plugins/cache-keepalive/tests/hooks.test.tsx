@@ -6,7 +6,18 @@ const T0 = 1_000_000_000
 
 type Fork = ModelForkResult
 
+/**
+ * How a main-thread request ends beneath the mod: `answer` a whole response; `silent` the step
+ * returns with nothing from the API (no stop reason, no usage); `broken` it throws before any
+ * piece; `cut` one piece of text arrives and then it throws. A retry marker cannot be played
+ * here: the test kit refuses an `engine` chunk the engine did not stream.
+ */
+type Reply = 'answer' | 'silent' | 'broken' | 'cut'
+
 type World = {
+  reply: Reply
+  /** How long after the request goes out the first piece of a `cut` reply arrives. */
+  firstPieceAfterMs: number
   forks: { at: number; prompt: string }[]
   logs: string[]
   status: (string | undefined)[]
@@ -29,7 +40,7 @@ const cold = (): Fork => ({ isAnswered: true, text: '.', usage: { ...ZERO, outpu
 const failing = (): Fork => ({ isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded' as const, usage: ZERO })
 
 function world(on: On, env: Record<string, string | undefined> = {}): World {
-  const w: World = { forks: [], logs: [], status: [], registered: [], clock: undefined as unknown as ReturnType<typeof mock.clock>, answer: warm, env, settings: {} }
+  const w: World = { reply: 'answer', firstPieceAfterMs: 0, forks: [], logs: [], status: [], registered: [], clock: undefined as unknown as ReturnType<typeof mock.clock>, answer: warm, env, settings: {} }
   w.clock = mock.clock(on, { now: T0 })
   on('env.get', ($, e) => ({ value: w.env[e.name] }))
   on('settings.read', () => ({ value: w.settings }))
@@ -46,7 +57,19 @@ function world(on: On, env: Record<string, string | undefined> = {}): World {
     return <Text>engine</Text>
   })
   on('turn.step', async function* ($, e) {
-    return { turnId: e.turnId, index: e.index, answer: '.', toolUses: [], stopReason: 'end_turn', usage: null }
+    const nothing = { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
+    switch (w.reply) {
+      case 'silent':
+        return nothing
+      case 'broken':
+        throw new Error('connection lost')
+      case 'cut':
+        if (w.firstPieceAfterMs > 0) await w.clock.advance(w.firstPieceAfterMs)
+        yield { kind: 'text' as const, index: 0, text: 'The answer st' }
+        throw new Error('interrupted')
+      default:
+        return { turnId: e.turnId, index: e.index, answer: '.', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+    }
   })
   return w
 }
@@ -60,15 +83,29 @@ async function keepalive($: any, args: string): Promise<string> {
 
 let turns = 0
 
-/** A main-thread turn: one request at its start, the turn ending `lengthMs` later. */
-async function turn($: any, w: World, lengthMs = 0, agentId?: string): Promise<void> {
+/**
+ * A main-thread turn: one request at its start, the turn ending `lengthMs` later for `reason`.
+ * A request that throws beneath (`w.reply` broken or cut) ends the reading there, as the engine's would.
+ */
+async function turn($: any, w: World, lengthMs = 0, agentId?: string, reason: 'answer' | 'aborted' | 'error' = 'answer'): Promise<void> {
   const turnId = `t${++turns}`
   await $.turn.start({ text: 'hi', turnId, ...(agentId ? { agentId } : {}) })
   const s = $.turn.step({ turnId, index: 0, model: 'm', messageCount: 1, ...(agentId ? { agentId } : {}) })
-  let n = await s.next()
-  while (!n.done) n = await s.next()
+  try {
+    let n = await s.next()
+    while (!n.done) n = await s.next()
+  } catch {
+    // the request failed beneath; the turn ends below with the reason the test gave
+  }
   if (lengthMs > 0) await advance(w, lengthMs)
-  await $.turn.complete({ answer: 'ok', durationMs: lengthMs, isAborted: false, turnId, reason: 'answer', ...(agentId ? { agentId } : {}) })
+  await $.turn.complete({ answer: 'ok', durationMs: lengthMs, isAborted: reason === 'aborted', turnId, reason, ...(agentId ? { agentId } : {}) })
+}
+
+/** A main-thread turn whose one request did not end in an answer: see Reply. */
+async function failedTurn($: any, w: World, reply: Exclude<Reply, 'answer'>, reason: 'aborted' | 'error'): Promise<void> {
+  w.reply = reply
+  await turn($, w, 0, undefined, reason)
+  w.reply = 'answer'
 }
 
 const start = ($: any) => $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
@@ -100,7 +137,7 @@ describe('cache-keepalive hooks', () => {
     expect(w.forks.length).toBe(1)
     expect(w.forks[0]!.at).toBe(T0 + 50 * M)
     expect(w.forks[0]!.prompt).toContain('single period')
-    expect(last(w.logs)).toBe('keepalive 1/2：已续命，cache 命中 100k/100k tokens（100%）')
+    expect(last(w.logs)).toBe('keepalive 1/2：已续命，cache 命中 100k/100k tokens（100%），输出 1 tokens')
     await advance(w, 50 * M)
     expect(w.forks.length).toBe(2)
     expect(w.forks[1]!.at).toBe(T0 + 100 * M)
@@ -220,11 +257,84 @@ describe('cache-keepalive hooks', () => {
     await turn($, w)
     await advance(w, 50 * M)
     expect(w.forks.length).toBe(1)
-    expect(w.logs.some(l => l.includes('未命中'))).toBe(true)
+    expect(w.logs).toContain('keepalive 1/3：cache 未命中（0%），只读到 0/90k tokens；这次请求写入 90k、未走 cache 的输入 0、输出 1 tokens')
     expect(last(w.logs)).toContain('已关闭')
     expect(last(w.status)).toBe(undefined)
     await advance(w, 100 * M)
     expect(w.forks.length).toBe(1)
+  })
+
+  // The timer's anchor is the last request a response came back to. One that went out and got
+  // nothing did not touch the cache, so a ping timed from it lands on a cache already gone.
+  for (const [reply, reason] of [['silent', 'aborted'], ['broken', 'error']] as const) {
+    test(`a request that gets nothing back (${reply}) leaves the anchor where it was`, ZH, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await keepalive($, '1')
+      await turn($, w)
+      await advance(w, 32 * M)
+      await failedTurn($, w, reply, reason)
+      expect(last(w.status)).toBe('keepalive 0/1 · 18m 后续命')
+      await advance(w, 18 * M)
+      expect(w.forks.length).toBe(1)
+      expect(w.forks[0]!.at).toBe(T0 + 50 * M)
+      expect(last(w.logs)).toContain('已续命')
+    })
+  }
+
+  test('a reply cut short after it began anchors on the moment its request went out', ZH, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await keepalive($, '1')
+    await turn($, w)
+    await advance(w, 40 * M)
+    w.firstPieceAfterMs = 2 * M
+    await failedTurn($, w, 'cut', 'aborted')
+    expect(last(w.status)).toBe('keepalive 0/1 · 48m 后续命')
+    await advance(w, 48 * M)
+    expect(w.forks.length).toBe(1)
+    expect(w.forks[0]!.at).toBe(T0 + 90 * M)
+  })
+
+  test('past the TTL, a request that gets nothing back does not bring the timer back; a reply that began does', ZH, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await turn($, w)
+    await advance(w, 70 * M)
+    expect(await keepalive($, '2')).toBe('keepalive 已开启 0/2 · cache 已过期')
+    await failedTurn($, w, 'silent', 'aborted')
+    expect(last(w.status)).toBe('keepalive 0/2 · cache 已过期')
+    await advance(w, 60 * M)
+    expect(w.forks.length).toBe(0)
+    await failedTurn($, w, 'cut', 'aborted')
+    expect(last(w.status)).toBe('keepalive 0/2 · 50m 后续命')
+    await advance(w, 50 * M)
+    expect(w.forks.length).toBe(1)
+    expect(w.forks[0]!.at).toBe(T0 + 180 * M)
+  })
+
+  test('a first turn that ends without an answer leaves nothing to keep alive', ZH, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await keepalive($, '1')
+    await failedTurn($, w, 'silent', 'aborted')
+    expect(last(w.status)).toBe('keepalive 0/1 · 等第一轮结束')
+    await advance(w, 70 * M)
+    expect(w.forks.length).toBe(0)
+    await turn($, w)
+    expect(last(w.status)).toBe('keepalive 0/1 · 50m 后续命')
+  })
+
+  test('an answered turn whose requests the mod did not see still anchors, at its end', ZH, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await keepalive($, '1')
+    await $.turn.start({ text: 'hi', turnId: 'unseen' })
+    await advance(w, 3 * M)
+    await $.turn.complete({ answer: 'ok', durationMs: 3 * M, isAborted: false, turnId: 'unseen', reason: 'answer' })
+    expect(last(w.status)).toBe('keepalive 0/1 · 50m 后续命')
+    await advance(w, 50 * M)
+    expect(w.forks[0]!.at).toBe(T0 + 53 * M)
   })
 
   test('only the latest /keepalive output row is drawn; older ones collapse; errors and other commands stay', ZH, async ($, on) => {
@@ -265,7 +375,7 @@ describe('cache-keepalive language', () => {
     expect(last(w.status)).toBe('keepalive 0/1 · next ping in 50m')
     await advance(w, 50 * M)
     expect(w.forks.length).toBe(1)
-    expect(last(w.logs)).toBe('keepalive 1/1: cache kept warm, 100k/100k tokens read from cache (100%)')
+    expect(last(w.logs)).toBe('keepalive 1/1: cache kept warm, 100k/100k tokens read from cache (100%), 1 output token')
     expect(last(w.status)).toBe('keepalive 1/1 · used up')
     expect(await keepalive($, '')).toContain('All pings are used')
     expect(await keepalive($, 'lots')).toContain(`Can't read "lots"`)

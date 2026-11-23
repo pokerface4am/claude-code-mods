@@ -16,7 +16,7 @@ This mod is the third option. It keeps the conversation exactly as it is, by rea
 
 ## What it does
 
-Once you arm it with `/keepalive N`, the mod waits until 50 minutes have passed since the session's last request, then sends a tiny tool-less fork of that request (`$.model.fork`) whose whole prompt is "reply with a single period". The request reads the cache, which starts its hour over. It repeats at most N times per absence, so it can never renew forever.
+Once you arm it with `/keepalive N`, the mod waits until 50 minutes have passed since the session's last request, then sends a tiny tool-less fork of that request (`$.model.fork`) whose prompt asks for a single period and nothing else, with no thinking first. The request reads the cache, which starts its hour over. It repeats at most N times per absence, so it can never renew forever.
 
 While it is installed, the mod also turns Claude Code's idle compaction off, since a summary is the very thing it exists to avoid. That is a default you can change; see [Idle compaction](#idle-compaction) below.
 
@@ -52,7 +52,7 @@ It is off in every new session until you arm it. The count goes back to 0 whenev
 
 With the defaults, N pings cover an absence of up to `N × 50 + 60` minutes: 3 pings cover three and a half hours.
 
-The status line shows `keepalive 1/3 · next ping in 42m`. Each ping leaves one dim line in the transcript saying how many tokens the cache served, for you to read when you are back. Only the latest `/keepalive` answer stays on screen; older ones collapse, so arming it several times leaves one line, not a stack.
+The status line shows `keepalive 1/3 · next ping in 42m`. Each ping leaves one dim line in the transcript saying how many tokens the cache served and how many the model generated, for you to read when you are back. Only the latest `/keepalive` answer stays on screen; older ones collapse, so arming it several times leaves one line, not a stack.
 
 ## What it costs, and what a miss costs
 
@@ -64,7 +64,7 @@ In multiples of the model's base input price, from Anthropic's [pricing page](ht
 | Claude Opus 5.5, Claude Sonnet 5.5 | 0.05x | 2x | 39 |
 | Models with the standard cache read | 0.1x | 2x | 19 |
 
-The last column is `(2 − read) ÷ read`: with a ping, you pay the read now and another read when you return, instead of the write. A ping also produces a few output tokens.
+The last column is `(2 − read) ÷ read`: with a ping, you pay the read now and another read when you return, instead of the write. A ping also produces a few output tokens: usually 3, for the period itself, and a few dozen when the model thinks first. Each ping's line in the transcript says how many.
 
 These are API list prices. A subscription is not billed per token, and Anthropic does not publish how cache reads and cache writes weigh against a plan's usage window, so take the table as the direction of the saving, not as a promise about your limits.
 
@@ -110,7 +110,8 @@ One thing I have not done is leave a 200K-token session idle for an hour on a fr
 ## The safety valves
 
 - Off by default in every session, and never more than N pings per absence.
-- A ping that finds the cache cold (under half the prompt served from cache) switches keep-alive off: the cache was gone before the ping, and pinging on would write the whole context each time.
+- The 50 minutes count from the last request that got a response. A request that went out and got nothing back (a dropped connection, an interrupt before the reply began) did not touch the cache, so it does not move the timer.
+- A ping that finds the cache cold (under half the prompt served from cache) switches keep-alive off: the cache was gone before the ping, so the ping paid for the context at far more than the read price, and the next one would too. Its line in the transcript gives the counts: read from cache, written, sent uncached, generated.
 - A ping that fails with an API error is retried after 5 minutes, and the retry counts against the cap.
 - Past the TTL the mod does not ping: writing the cache now costs the same as writing it on your next message.
 - After a compaction the mod waits for the next turn instead of pinging the old conversation.

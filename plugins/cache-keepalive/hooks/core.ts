@@ -11,9 +11,20 @@ export const PLUGIN = 'cache-keepalive'
 export const COMMAND = 'keepalive'
 export const MINUTE_MS = 60_000
 
-/** The one user message a ping appends: the model answers with one character. */
+/**
+ * The one user message a ping appends: the model answers with one character.
+ *
+ * It asks for haste in words, and the fork names no `effort`. A session on a high effort level
+ * otherwise thinks before the period: in one test session on Fable 5.2 at xhigh a ping generated
+ * about 70 output tokens worded as "Reply with a single period and nothing else", and 3 worded
+ * like this. A model may still think now and then (Haiku 5.5 did, a few dozen tokens, under
+ * either wording). `effort: 'low'` on the fork never thought in those tests, but on a model that
+ * does not take effort per message it makes the ping write the whole conversation to the cache
+ * again, and it needs Claude Code 2.1.318. The wording moves nothing ahead of the prompt, so the
+ * cache is read on every model.
+ */
 export const PING_PROMPT =
-  '[automated cache keep-alive ping] Reply with a single period and nothing else.'
+  '[automated cache keep-alive ping] This is not a task and needs no thought. You have no tools here. Answer at once with a single period and nothing else.'
 
 export type Options = {
   intervalMinutes: number
@@ -216,24 +227,49 @@ export function describe(t: Messages, plan: KeepalivePlan | null, d: Decision, o
   return lines.join('\n')
 }
 
+/**
+ * Whether a response came back to a main-thread request, from the step's result alone: the API
+ * gave a stop reason or a usage. Both are null when the request failed, was interrupted before
+ * a message, or was never made, and such a request did not touch the prompt cache.
+ */
+export function isAnswered(step: { stopReason: unknown; usage: unknown }): boolean {
+  return step.stopReason !== null || step.usage !== null
+}
+
 /** Below this share of the prompt served from cache, the ping found the cache cold. */
 export const COLD_RATIO = 0.5
 
-export type Hit = { ratio: number; cached: number; total: number }
+/**
+ * What one ping cost, as the API counted it. `total` is the whole prompt: `cached` of it was
+ * read from the cache, `written` written to it, and `uncached` neither. `output` is what the
+ * model generated to answer.
+ */
+export type Hit = { ratio: number; cached: number; total: number; written: number; uncached: number; output: number }
 
-/** How much of the ping's prompt the cache served. */
+/** How much of the ping's prompt the cache served, and what the rest of the ping cost. */
 export function hitOf(u: ModelUsage): Hit {
   const cached = u.cache_read_input_tokens
   const total = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
-  return { ratio: total === 0 ? 0 : cached / total, cached, total }
+  return {
+    ratio: total === 0 ? 0 : cached / total,
+    cached,
+    total,
+    written: u.cache_creation_input_tokens,
+    uncached: u.input_tokens,
+    output: u.output_tokens,
+  }
 }
 
 const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : String(n))
 
-/** One transcript line per ping, for the person to read when they are back. */
+/**
+ * One transcript line per ping, for the person to read when they are back. A cold ping's line
+ * gives the counts as they came and claims nothing about them: whether the cache holds the
+ * conversation again afterwards is not something a ping's own usage tells.
+ */
 export function pingReport(t: Messages, plan: KeepalivePlan, hit: Hit): string {
   const pct = Math.round(hit.ratio * 100)
   const head = `${STATUS_HEAD}${plan.used}/${plan.max}`
-  if (hit.ratio >= COLD_RATIO) return t.pingWarm(head, k(hit.cached), k(hit.total), pct)
-  return t.pingCold(head, pct, k(hit.total))
+  if (hit.ratio >= COLD_RATIO) return t.pingWarm(head, k(hit.cached), k(hit.total), pct, k(hit.output))
+  return t.pingCold(head, pct, k(hit.cached), k(hit.total), k(hit.written), k(hit.uncached), k(hit.output))
 }

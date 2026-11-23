@@ -1,6 +1,6 @@
 {
   "name": "cache-keepalive",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Keep the session's prompt cache warm while you are away: /keepalive N forks a tiny request every ~50 min, at most N times per idle stretch",
   "author": { "name": "PokerFace4am", "url": "https://x.com/4amPokerFace" },
   "homepage": "https://github.com/pokerface4am/claude-code-mods",

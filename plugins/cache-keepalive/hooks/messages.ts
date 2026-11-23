@@ -44,9 +44,10 @@ const zh = {
   idleOn: 'idle compaction 开着：长对话闲置约一小时会被压成摘要。要保留完整对话，在 /config 里把它关掉。',
 
   // transcript lines; `head` is `keepalive used/max`
-  pingWarm: (head: string, cached: string, total: string, percent: number) =>
-    `${head}：已续命，cache 命中 ${cached}/${total} tokens（${percent}%）`,
-  pingCold: (head: string, percent: number, total: string) => `${head}：cache 未命中（${percent}%），已重新写入 ${total} tokens`,
+  pingWarm: (head: string, cached: string, total: string, percent: number, output: string) =>
+    `${head}：已续命，cache 命中 ${cached}/${total} tokens（${percent}%），输出 ${output} tokens`,
+  pingCold: (head: string, percent: number, cached: string, total: string, written: string, uncached: string, output: string) =>
+    `${head}：cache 未命中（${percent}%），只读到 ${cached}/${total} tokens；这次请求写入 ${written}、未走 cache 的输入 ${uncached}、输出 ${output} tokens`,
   coldOff: (ago: string) =>
     `keepalive：上次请求 ${ago} 前，cache 却已失效，已关闭；若 TTL 比间隔短，请在 /config 调小 intervalMinutes`,
   nothingToFork: 'keepalive：没有可续的对话（/clear 之后？），已关闭',
@@ -93,8 +94,10 @@ const en: Messages = {
   idleOn:
     'Idle compaction is on: a long conversation left idle for about an hour is replaced by a summary. To keep the full conversation, turn it off in /config.',
 
-  pingWarm: (head, cached, total, percent) => `${head}: cache kept warm, ${cached}/${total} tokens read from cache (${percent}%)`,
-  pingCold: (head, percent, total) => `${head}: cache miss (${percent}%), ${total} tokens written again`,
+  pingWarm: (head, cached, total, percent, output) =>
+    `${head}: cache kept warm, ${cached}/${total} tokens read from cache (${percent}%), ${output} output ${output === '1' ? 'token' : 'tokens'}`,
+  pingCold: (head, percent, cached, total, written, uncached, output) =>
+    `${head}: cache miss (${percent}%), only ${cached}/${total} tokens read from cache; this request: ${written} written, ${uncached} uncached input, ${output} output`,
   coldOff: ago =>
     `keepalive: the last request was ${ago} ago and the cache was already gone, so keepalive is off; if the TTL is shorter than the interval, lower intervalMinutes in /config`,
   nothingToFork: 'keepalive: no conversation to keep warm (after /clear?), so it is off',
