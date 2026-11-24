@@ -64,7 +64,7 @@ export function parseCommand(t: Messages, args: string, current: Budget): Comman
     const arg = tokens[1]?.toLowerCase()
     if (arg === 'off') return { kind: 'poll', seconds: 0 }
     const seconds = Number(arg)
-    if (!(seconds >= MIN_POLL_SECONDS && seconds <= 3600)) {
+    if (!(seconds >= MIN_POLL_SECONDS && seconds <= MAX_POLL_SECONDS)) {
       return { kind: 'error', message: t.pollArg(MIN_POLL_SECONDS) }
     }
     return { kind: 'poll', seconds }
@@ -199,7 +199,14 @@ function describeSpec(t: Messages, spec: WinSpec): string {
   return parts.join(' / ')
 }
 
-export type ShowInfo = { pending?: Pending; pollSeconds?: number; costPerRequest?: number; inFlight?: number }
+export type ShowInfo = {
+  pending?: Pending
+  pollSeconds?: number
+  /** Minutes until the next poll when polling is paused after a failure. */
+  pollPausedMinutes?: number
+  costPerRequest?: number
+  inFlight?: number
+}
 
 /** `5h 48/70 [absolute ≤70] ok · week ...`: the windows on one line. */
 function windowsLine(t: Messages, budget: Budget, states: readonly WindowState[]): string {
@@ -210,7 +217,7 @@ function windowsLine(t: Messages, budget: Budget, states: readonly WindowState[]
 
 /** What `/budget` with no arguments prints: two lines, the usage behind `/budget help`. */
 export function showText(t: Messages, budget: Budget, readings: readonly Reading[], info: ShowInfo = {}): string {
-  const poll = info.pollSeconds ? t.polling(info.pollSeconds) : t.notPolling
+  const poll = !info.pollSeconds ? t.notPolling : info.pollPausedMinutes ? t.pollingPaused(info.pollPausedMinutes) : t.polling(info.pollSeconds)
   if (isEmpty(budget)) return t.noBudget(poll)
   const states = evaluate(budget, readings, info.pending)
   const cost = info.costPerRequest !== undefined ? t.cost(fmt(info.costPerRequest), info.inFlight ?? 0) : ''
@@ -277,11 +284,46 @@ export function pushRing(ring: readonly string[], uuid: string): string[] {
   return [...ring.filter(u => u !== uuid), uuid].slice(-RING_SIZE)
 }
 
-export const MIN_POLL_SECONDS = 15
-export const DEFAULT_POLL_SECONDS = 90
+/**
+ * The polling interval's floor and default. A session that is sending requests gets the account's
+ * figures back with every response, so polling only covers the time it sits quiet while another
+ * session uses the account: five minutes is enough for that. The usage endpoint's limit is not
+ * published; user reports (anthropics/claude-code#77477) have it per account, shared with /usage
+ * and with every other session.
+ */
+export const MIN_POLL_SECONDS = 60
+export const MAX_POLL_SECONDS = 3600
+export const DEFAULT_POLL_SECONDS = 300
 
 /** Settings shared by every session of this account, kept under one store key. */
 export type Config = { pollSeconds: number }
+
+/**
+ * A stored interval as it is used: the default when none is stored, 0 for off, anything else
+ * held to the allowed range (an interval stored by a version with a lower floor is raised).
+ */
+export function pollSecondsOf(stored: unknown): number {
+  if (typeof stored !== 'number' || !Number.isFinite(stored)) return DEFAULT_POLL_SECONDS
+  if (stored <= 0) return 0
+  return Math.min(MAX_POLL_SECONDS, Math.max(MIN_POLL_SECONDS, stored))
+}
+
+/** How long polling pauses after a failed poll: the first of a streak, then each one after it. */
+export const BACKOFF_FIRST_MS = 10 * 60_000
+export const BACKOFF_REPEAT_MS = 15 * 60_000
+export const BACKOFF_MAX_MS = 60 * 60_000
+
+/**
+ * The pause after the `consecutive`-th failed poll in a row. A `Retry-After` in seconds can only
+ * lengthen it, up to BACKOFF_MAX_MS: the endpoint has been seen answering 429 with
+ * `retry-after: 0`, or with no such header, for hours, so a short or missing value is not taken
+ * as leave to ask again at once.
+ */
+export function backoffMs(retryAfter: string | undefined, consecutive: number): number {
+  const floor = consecutive > 1 ? BACKOFF_REPEAT_MS : BACKOFF_FIRST_MS
+  const asked = Number(retryAfter) * 1000
+  return Math.min(BACKOFF_MAX_MS, Math.max(floor, Number.isFinite(asked) ? asked : 0))
+}
 
 /**
  * Readings out of the account usage endpoint's body (what /usage shows):

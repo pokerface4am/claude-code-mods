@@ -33,7 +33,7 @@ Needs Claude Code 2.1.287 or later in the terminal. To check that mods can load 
 /budget 5h<=70 week+5   combinable; both kinds on one window in one command: the lower line wins
                         (a later command for a window replaces that window's line)
 /budget off [5h|week]   remove every cap, or one window's
-/budget poll 90         account usage polling interval in seconds (15–3600, default 90; `poll off` stops it; shared by all sessions)
+/budget poll 300        account usage polling interval in seconds (60–3600, default 300; `poll off` stops it; shared by all sessions)
 ```
 
 `/budget` can be typed while Claude is still answering and takes effect at once, without interrupting: the new cap applies from the next model request. A command that changes something leaves nothing in the transcript; it confirms with one toast and updates the status line. A bare `/budget` prints two lines of state, and `/budget help` prints the usage.
@@ -56,7 +56,7 @@ Window names are `5h`, and `week` / `wk` / `7d`. The status line reads `budget 5
 
 Claude Code hands a mod the percentages from **this session's last API response**. They stand still while another session is using the account, so the mod does two more things:
 
-1. **It polls the account's usage.** While a cap is set, every 90 seconds (`/budget poll N` changes it) it asks the endpoint behind `/usage` and merges the answer with the response figures: within one window the higher figure wins, since usage only grows and the two sources round differently; after a reset the newer window wins. Three failures in a row produce one notice, and the mod goes on with the response figures alone.
+1. **It polls the account's usage.** While a cap is set, every 5 minutes (`/budget poll N` changes it) it asks the endpoint behind `/usage` and merges the answer with the response figures: within one window the higher figure wins, since usage only grows and the two sources round differently; after a reset the newer window wins. The interval can be that long because a session that is sending requests gets the account's figures back with every response; polling only covers the time it sits quiet while another session uses the account. The endpoint is rate limited and the limit is not published; going by user reports in the Claude Code repository it is per account, and while it is tripped `/usage` cannot read either. So a failed poll (a rate-limited one included) pauses polling: 10 minutes at first, then 15 minutes between tries while the failures go on, longer when the endpoint's `Retry-After` asks for it, up to an hour. The pause is announced once, the mod goes on with the response figures alone, and `/budget` shows how long is left.
 2. **It estimates the requests in flight.** Before each model request it takes how much the last 8 completed requests raised the 5h reading, multiplies that per-request figure by the number of requests in flight (the one about to go included), and adds it to the reading before comparing with the cap. Other sessions' use inflates that estimate, so it errs toward stopping early. `/budget` shows the current per-request figure and the number in flight.
 
 ## What this mod touches
@@ -72,7 +72,7 @@ A mod is code that runs with your permissions, so here is all of it. `claude plu
 ## Known limits
 
 - The figures are **account-level** percentages; there is no "this session used X". A relative allowance therefore also counts what other sessions use meanwhile, and stops early. An absolute line has no such problem.
-- The cap can still be passed by a little. The in-flight figure is an estimate; it is 0 until the session has completed its first request; and a child process's first request goes out before it has any reading.
+- The cap can still be passed by a little. When a session picks up again after sitting quiet, its account figure is up to one polling interval old (5 minutes by default, longer while polling is paused); if another session crossed the line meanwhile, the first request still goes out, and only its response stops the next one. The in-flight figure is an estimate; it is 0 until the session has completed its first request; and a child process's first request goes out before it has any reading.
 - Tool calls already issued by the response that reached the cap still run. Tools use no quota by themselves; the Agent tool and child `claude` processes are stopped separately.
 - Only the `five_hour` and `seven_day` windows are read. A model-specific weekly limit, where a plan has one, is not covered.
 - When the mod itself fails it **lets requests through**: the status line shows `budget: ERROR` and a toast says the protection is off.

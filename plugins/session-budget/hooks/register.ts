@@ -1,6 +1,7 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
+  backoffMs,
   blockMessage,
   confirmText,
   costPerRequest,
@@ -13,6 +14,7 @@ import {
   parseCommand,
   parseUsageBody,
   pendingFor,
+  pollSecondsOf,
   pushRing,
   pushSample,
   showText,
@@ -36,7 +38,7 @@ const TAIL_TIMEOUT_MS = 15000
 /** The account usage endpoint /usage reads: live figures, other sessions included. */
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
 const USAGE_HEADERS = { 'anthropic-beta': 'oauth-2025-04-20' }
-const POLL_FAILURES_BEFORE_NOTICE = 3
+const MINUTE_MS = 60_000
 
 /** This process's view of its session; rebuilt from $.store after a reload. */
 type Live = {
@@ -59,7 +61,10 @@ let live: Live | undefined
 let hasFaulted = false
 let config: Config = { pollSeconds: DEFAULT_POLL_SECONDS }
 let pollTimer: Timer | undefined
+/** Failed polls in a row; the first of a streak is the one that notifies. */
 let pollFailures = 0
+/** Until this moment the timer's ticks send nothing: the pause a failed poll starts. */
+let pollPausedUntil = 0
 /** The words of this session's messages; set from the `language` option at session.start. */
 let t: Messages = messages('en')
 
@@ -196,7 +201,13 @@ async function fault($: EngineInterface, err: unknown): Promise<void> {
 
 async function loadConfig($: EngineInterface): Promise<void> {
   const stored = (await $.store.get(CONFIG_KEY)) as Partial<Config> | undefined
-  if (stored && typeof stored.pollSeconds === 'number') config = { pollSeconds: stored.pollSeconds }
+  if (stored) config = { pollSeconds: pollSecondsOf(stored.pollSeconds) }
+}
+
+/** Minutes left of the pause a failed poll started; undefined when polling is not paused. */
+async function pausedMinutes($: EngineInterface): Promise<number | undefined> {
+  const left = pollPausedUntil - (await $.clock.now())
+  return left > 0 ? Math.ceil(left / MINUTE_MS) : undefined
 }
 
 async function setPoll($: EngineInterface, pollSeconds: number): Promise<void> {
@@ -221,14 +232,27 @@ function syncPoll($: EngineInterface): void {
   })
 }
 
+/**
+ * One poll, unless a failed one has paused polling. Any failure starts a pause (the endpoint
+ * refusing, an error status, a body that no longer parses): going by user reports the endpoint's
+ * limit is per account, and asking again on every tick keeps it tripped, for this session and
+ * for /usage alike. The pause counts from the tick, so a pause of whole intervals ends on a tick.
+ * Only the first failure of a streak notifies; a poll that succeeds ends the streak.
+ */
 async function poll($: EngineInterface): Promise<void> {
   const state = await current($)
   if (!state.record) return
+  const tickAt = await $.clock.now()
+  if (tickAt < pollPausedUntil) return
+  let retryAfter: string | undefined
   try {
     const auth = await $.session.authorize()
     if (!auth) throw new Error(t.noCredential)
     const res = await $.http.fetch(USAGE_URL, { auth: auth.handle, headers: USAGE_HEADERS })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    if (!res.ok) {
+      retryAfter = res.headers['retry-after']
+      throw new Error(`HTTP ${res.status}`)
+    }
     const polled = parseUsageBody(res.text)
     if (polled.length === 0) throw new Error(t.badUsageBody)
     pollFailures = 0
@@ -236,8 +260,10 @@ async function poll($: EngineInterface): Promise<void> {
     await check($)
   } catch (err) {
     pollFailures++
-    if (pollFailures === POLL_FAILURES_BEFORE_NOTICE) {
-      $.ui.toast(t.pollFailing(pollFailures, err instanceof Error ? err.message : String(err)))
+    const pauseMs = backoffMs(retryAfter, pollFailures)
+    pollPausedUntil = tickAt + pauseMs
+    if (pollFailures === 1) {
+      $.ui.toast(t.pollPaused(err instanceof Error ? err.message : String(err), Math.round(pauseMs / MINUTE_MS)))
     }
   }
 }
@@ -330,7 +356,13 @@ async function runCommand($: EngineInterface, args: string): Promise<string | un
   if (isEmpty(after)) $.ui.status(undefined)
   else await check($, readings)
   const now = await current($)
-  const info = { pending: await pendingNow($), pollSeconds: config.pollSeconds, costPerRequest: costs(now).five_hour, inFlight: now.inFlight }
+  const info = {
+    pending: await pendingNow($),
+    pollSeconds: config.pollSeconds,
+    pollPausedMinutes: await pausedMinutes($),
+    costPerRequest: costs(now).five_hour,
+    inFlight: now.inFlight,
+  }
   if (cmd.kind === 'show') return showText(t, after, readings, info)
   $.ui.toast(confirmText(t, cmd, after, readings, info))
   return undefined
@@ -344,7 +376,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'budget',
       description: t.commandDescription,
-      argumentHint: '5h<=70 week+5 | off | poll 90',
+      argumentHint: '5h<=70 week+5 | off | poll 300',
       immediate: true,
     })
     await loadConfig($)

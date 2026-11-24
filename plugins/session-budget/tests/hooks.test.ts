@@ -13,6 +13,8 @@ type World = {
   clock: ReturnType<typeof mock.clock>
   fetches: { url: string; auth?: string }[]
   usageBody: string | undefined
+  /** When set, the usage endpoint answers with this error status (and headers) instead. */
+  usageError: { status: number; headers?: Record<string, string> } | undefined
   authorized: boolean
   /** Every argv handed to process.run, in order. */
   runs: string[][]
@@ -43,6 +45,7 @@ function world(on: On, init: Partial<World> & { store?: Record<string, unknown> 
     clock: undefined as unknown as ReturnType<typeof mock.clock>,
     fetches: [],
     usageBody: undefined,
+    usageError: undefined,
     authorized: true,
     runs: [],
     tails: {},
@@ -53,6 +56,7 @@ function world(on: On, init: Partial<World> & { store?: Record<string, unknown> 
   on('session.authorize', () => ({ value: w.authorized ? { handle: 'h-1', kind: 'bearer' } : null }))
   on('http.fetch', ($, e) => {
     w.fetches.push({ url: e.url, auth: e.init?.auth })
+    if (w.usageError) return { value: { status: w.usageError.status, ok: false, headers: w.usageError.headers ?? {}, text: 'no' } }
     return w.usageBody === undefined
       ? { value: { status: 500, ok: false, headers: {}, text: 'boom' } }
       : { value: { status: 200, ok: true, headers: {}, text: w.usageBody } }
@@ -112,7 +116,7 @@ describe('session-budget hooks', () => {
     const shown = await budget($, '')
     expect(shown.split('\n').length).toBe(2)
     expect(shown).toContain('5h 10/70 [绝对 ≤70] 正常')
-    expect(shown).toContain('轮询 90 秒')
+    expect(shown).toContain('轮询 300 秒')
     expect(await budget($, 'help')).toContain('用法')
   })
 
@@ -121,7 +125,9 @@ describe('session-budget hooks', () => {
     await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
     expect(w.fetches.length).toBe(0)
     await budget($, '5h<=70')
-    await w.clock.advance(90_000)
+    await w.clock.advance(299_000)
+    expect(w.fetches.length).toBe(0)
+    await w.clock.advance(1_000)
     expect(w.fetches.length).toBe(1)
     expect(w.fetches[0]!.url).toContain('/api/oauth/usage')
     expect(w.fetches[0]!.auth).toBe('h-1')
@@ -130,35 +136,83 @@ describe('session-budget hooks', () => {
     expect(r.answer).toContain('已触顶')
     expect(w.requests).toBe(0)
     expect(w.status.at(-1)).toContain('75/70')
-    await w.clock.advance(90_000)
+    await w.clock.advance(300_000)
     expect(w.fetches.length).toBe(2)
   })
 
   test('polling: no timer without a budget, none after /budget off, interval set by /budget poll', ZH, async ($, on) => {
     const w = world(on, { usageBody: usageJson(20) })
     await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
-    await w.clock.advance(300_000)
+    await w.clock.advance(600_000)
     expect(w.fetches.length).toBe(0)
-    expect(await budget($, 'poll 30')).toBe('')
-    expect(w.toasts.at(-1)).toContain('30 秒')
+    expect(await budget($, 'poll 60')).toBe('')
+    expect(w.toasts.at(-1)).toContain('60 秒')
     await budget($, '5h<=70')
-    await w.clock.advance(60_000)
+    await w.clock.advance(120_000)
     expect(w.fetches.length).toBe(2)
     await budget($, 'off')
-    await w.clock.advance(300_000)
+    await w.clock.advance(600_000)
     expect(w.fetches.length).toBe(2)
-    expect(await budget($, 'poll 5')).toContain('15–3600')
+    expect(await budget($, 'poll 30')).toContain('60–3600')
   })
 
-  test('polling: failures fall back to the headers and notify once after three', ZH, async ($, on) => {
+  test('polling: an interval stored below the floor is raised to it', ZH, async ($, on) => {
+    world(on, { store: { 'budget-config': { pollSeconds: 15 } } })
+    await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
+    expect(await budget($, '')).toContain('轮询 60 秒')
+  })
+
+  test('polling: a failed poll pauses polling, notifies once, and the headers go on being used', ZH, async ($, on) => {
     const w = world(on)
+    const paused = () => w.toasts.filter(t => t.includes('轮询失败'))
     await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
     await budget($, '5h<=70')
-    await w.clock.advance(90_000 * 4)
-    expect(w.fetches.length).toBe(4)
-    expect(w.toasts.filter(t => t.includes('轮询连续失败')).length).toBe(1)
+    await w.clock.advance(300_000)
+    expect(w.fetches.length).toBe(1)
+    expect(paused()).toEqual(['[session-budget] 账号用量轮询失败（HTTP 500），暂停 10 分钟后再试，期间用本 session 的响应读数'])
+    expect(await budget($, '')).toContain('轮询暂停中，约 10 分钟后再试')
+    // The tick 5 minutes on falls inside the 10-minute pause; the one after it asks again.
+    await w.clock.advance(300_000)
+    expect(w.fetches.length).toBe(1)
+    await w.clock.advance(300_000)
+    expect(w.fetches.length).toBe(2)
+    // A second failure in a row pauses 15 minutes and says nothing more.
+    await w.clock.advance(600_000)
+    expect(w.fetches.length).toBe(2)
+    await w.clock.advance(300_000)
+    expect(w.fetches.length).toBe(3)
+    expect(paused().length).toBe(1)
     const r = await step($)
     expect(r.answer).toBe('model answer')
+  })
+
+  test('polling: a 429 waits out a longer Retry-After, then a good answer resumes the interval', ZH, async ($, on) => {
+    const w = world(on, { usageBody: usageJson(75), usageError: { status: 429, headers: { 'retry-after': '1200' } } })
+    await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
+    await budget($, '5h<=70')
+    await w.clock.advance(300_000)
+    expect(w.fetches.length).toBe(1)
+    expect(w.toasts.at(-1)).toContain('HTTP 429')
+    expect(w.toasts.at(-1)).toContain('暂停 20 分钟')
+    await w.clock.advance(900_000)
+    expect(w.fetches.length).toBe(1)
+    w.usageError = undefined
+    await w.clock.advance(300_000)
+    expect(w.fetches.length).toBe(2)
+    expect(w.status.at(-1)).toContain('75/70')
+    expect(await budget($, '')).toContain('轮询 300 秒')
+    await w.clock.advance(300_000)
+    expect(w.fetches.length).toBe(3)
+  })
+
+  test('polling: a 429 with retry-after 0 still pauses', ZH, async ($, on) => {
+    const w = world(on, { usageError: { status: 429, headers: { 'retry-after': '0' } } })
+    await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
+    await budget($, '5h<=70')
+    await w.clock.advance(300_000)
+    expect(w.toasts.at(-1)).toContain('暂停 10 分钟')
+    await w.clock.advance(300_000)
+    expect(w.fetches.length).toBe(1)
   })
 
   test('in-flight estimate: a request expected to cross the ceiling is not sent', ZH, async ($, on) => {
@@ -294,7 +348,7 @@ describe('session-budget language', () => {
     expect(w.registered[0]!.description).toBe("Cap this session's 5h / weekly usage (/budget help)")
     expect(await budget($, '5h<=70')).toBe('')
     expect(w.toasts.at(-1)).toBe('[session-budget] Cap updated: 5h 10/70 [absolute ≤70] ok')
-    expect(await budget($, '')).toContain('polling every 90s')
+    expect(await budget($, '')).toContain('polling every 300s')
     expect(await budget($, 'help')).toContain('Usage: /budget')
     expect(await budget($, 'nonsense')).toContain(`Can't read "nonsense"`)
     await budget($, '5h<=10')

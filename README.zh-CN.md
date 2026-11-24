@@ -44,7 +44,7 @@ claude plugin install cache-keepalive --marketplace pokerface4am/claude-code-mod
 
 mod 是以你的权限运行的代码。每个 mod 的 README 里都列出了它读什么、写什么、发什么，这里是简版：
 
-- **session-budget** 会用你的登录态读你自己的用量。设了上限时，每 90 秒对 `https://api.anthropic.com/api/oauth/usage` 发一次 GET，这就是自带的 `/usage` 命令背后的接口。凭证由 Claude Code 自己附上，token 不会到 mod 的代码里。这个接口不在公开文档里。`/budget poll off` 可以关掉。除此之外它不发任何网络请求。
+- **session-budget** 会用你的登录态读你自己的用量。设了上限时，每 5 分钟对 `https://api.anthropic.com/api/oauth/usage` 发一次 GET，这就是自带的 `/usage` 命令背后的接口。凭证由 Claude Code 自己附上，token 不会到 mod 的代码里。这个接口不在公开文档里。`/budget poll off` 可以关掉。除此之外它不发任何网络请求。
 - **cache-keepalive** 会在你离开时发模型请求，这就是它的全部功能，每一次都消耗你的用量。你不在那个 session 里开启它就不发，开了也不会超过你给的次数。另外，装着它的时候，Claude Code 读到的 `idleCompaction` 设置会是关闭，因为摘要正是它要避免的东西。它不写任何设置文件，你自己写的值优先，mod 的 `disableIdleCompaction` 选项可以保留 idle compaction。
 
 `claude plugin validate <目录>` 会从源码里打印出一个 mod 注册的每个钩子和发起的每种调用。

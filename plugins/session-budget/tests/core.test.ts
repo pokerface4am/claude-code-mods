@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { blockMessage, ceilingOf, confirmText, COST_SPAN, costPerRequest, evaluate, findParent, mergeReadings, normalize, parseCommand, parseUsageBody, pendingFor, pushRing, pushSample, showText, statusText, TAIL_LINES, tailCommands, uuidsOf, warnMessage, withoutWindows, worst } from '../hooks/core'
+import { backoffMs, BACKOFF_FIRST_MS, BACKOFF_MAX_MS, BACKOFF_REPEAT_MS, blockMessage, ceilingOf, confirmText, COST_SPAN, costPerRequest, evaluate, findParent, mergeReadings, normalize, parseCommand, parseUsageBody, pendingFor, pollSecondsOf, pushRing, pushSample, showText, statusText, TAIL_LINES, tailCommands, uuidsOf, warnMessage, withoutWindows, worst } from '../hooks/core'
 import type { CostSample, Reading, SessionRecord } from '../hooks/core'
 import { fixedLang, langOfLocale, messages } from '../hooks/messages'
 
@@ -145,6 +145,32 @@ describe('account usage polling', () => {
     expect(mergeReadings(h, [{ kind: 'five_hour', percentUsed: 2, resetsAt: later }])[0]!.percentUsed).toBe(2)
     expect(mergeReadings([], [{ kind: 'seven_day', percentUsed: 9 }])).toEqual([{ kind: 'seven_day', percentUsed: 9 }])
   })
+
+  test('pollSecondsOf: the default when nothing is stored, 0 for off, the rest held to 60–3600', () => {
+    expect(pollSecondsOf(undefined)).toBe(300)
+    expect(pollSecondsOf('90')).toBe(300)
+    expect(pollSecondsOf(NaN)).toBe(300)
+    expect(pollSecondsOf(0)).toBe(0)
+    expect(pollSecondsOf(15)).toBe(60)
+    expect(pollSecondsOf(90)).toBe(90)
+    expect(pollSecondsOf(99999)).toBe(3600)
+  })
+
+  test('backoffMs: 10 minutes, 15 from the second failure in a row, and Retry-After only lengthens it', () => {
+    expect(backoffMs(undefined, 1)).toBe(BACKOFF_FIRST_MS)
+    expect(backoffMs(undefined, 2)).toBe(BACKOFF_REPEAT_MS)
+    expect(backoffMs(undefined, 9)).toBe(BACKOFF_REPEAT_MS)
+    // Seen from the endpoint: 0, a few hundred seconds, or nothing at all.
+    expect(backoffMs('0', 1)).toBe(BACKOFF_FIRST_MS)
+    expect(backoffMs('471', 1)).toBe(BACKOFF_FIRST_MS)
+    expect(backoffMs('700', 1)).toBe(700_000)
+    expect(backoffMs('700', 2)).toBe(BACKOFF_REPEAT_MS)
+    expect(backoffMs('86400', 1)).toBe(BACKOFF_MAX_MS)
+    // An HTTP date, a negative or an empty value is no usable number: the floor stands.
+    expect(backoffMs('Wed, 21 Oct 2026 07:28:00 GMT', 1)).toBe(BACKOFF_FIRST_MS)
+    expect(backoffMs('-5', 1)).toBe(BACKOFF_FIRST_MS)
+    expect(backoffMs('', 2)).toBe(BACKOFF_REPEAT_MS)
+  })
 })
 
 describe('per-request cost estimate', () => {
@@ -212,6 +238,11 @@ describe('messages in Chinese and in English', () => {
     expect(showText(E, budget, readings, info)).toBe(
       '5h 10/70 [absolute ≤70] ok · week 57/62 [relative +5 (baseline 57)] ok\npolling every 90s · about 1.5 points per request (5h) · 2 in flight · /budget help for usage',
     )
+    const paused = { pollSeconds: 300, pollPausedMinutes: 7 }
+    expect(showText(T, budget, readings, paused).split('\n')[1]).toBe('轮询暂停中，约 7 分钟后再试 · /budget help 看用法')
+    expect(showText(E, budget, readings, paused).split('\n')[1]).toBe('polling paused, next try in about 7 min · /budget help for usage')
+    // Polling switched off stays "not polling", whatever pause was left.
+    expect(showText(E, budget, readings, { pollSeconds: 0, pollPausedMinutes: 7 }).split('\n')[1]).toBe('not polling · /budget help for usage')
     expect(showText(T, {}, readings)).toBe('本 session 未设上限（不轮询）。/budget help 看用法')
     expect(showText(E, {}, readings)).toBe('No cap on this session (not polling). /budget help for usage')
     expect(confirmText(T, { kind: 'set', budget }, { five_hour: { abs: 70 } }, readings)).toBe('[session-budget] 上限已更新：5h 10/70 [绝对 ≤70] 正常')
@@ -228,7 +259,10 @@ describe('messages in Chinese and in English', () => {
       message: `Can't read "5h=70". Write 5h<=70 (absolute line) or 5h+20 (relative allowance); the windows are 5h and week`,
     })
     expect(parseCommand(E, 'off fable', {})).toEqual({ kind: 'error', message: 'Unknown window: fable (use 5h or week)' })
-    expect(parseCommand(E, 'poll 5', {})).toEqual({ kind: 'error', message: 'poll takes seconds (15–3600) or off, e.g. /budget poll 90' })
+    expect(parseCommand(E, 'poll 5', {})).toEqual({ kind: 'error', message: 'poll takes seconds (60–3600) or off, e.g. /budget poll 300' })
+    expect(parseCommand(E, 'poll 59', {}).kind).toBe('error')
+    expect(parseCommand(E, 'poll 60', {})).toEqual({ kind: 'poll', seconds: 60 })
+    expect(parseCommand(E, 'poll 3601', {}).kind).toBe('error')
     expect(parseCommand(E, '5h<=150', {})).toEqual({ kind: 'error', message: 'The value in "5h<=150" must be between 0 and 100' })
   })
 
