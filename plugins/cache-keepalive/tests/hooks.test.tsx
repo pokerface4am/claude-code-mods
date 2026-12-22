@@ -32,6 +32,7 @@ type World = {
 /** The language a test runs in; without either, the mod is on `auto`. */
 const ZH = { options: { language: 'zh' } }
 const EN = { options: { language: 'en' } }
+const ZH_AUTO = { options: { language: 'zh', autoArm: true } }
 const EN_KEEP_IDLE = { options: { language: 'en', disableIdleCompaction: false } }
 
 const ZERO = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
@@ -362,6 +363,56 @@ describe('cache-keepalive hooks', () => {
     world(on)
     await start($)
     expect(await keepalive($, 'lots')).toContain('/keepalive +N')
+  })
+})
+
+describe('cache-keepalive arming by itself', () => {
+  test('autoArm: a new session is armed with the default max and pings that many times', ZH_AUTO, async ($, on) => {
+    const w = world(on)
+    await start($)
+    expect(last(w.status)).toBe('keepalive 0/3 · 等第一轮结束')
+    await advance(w, 120 * M)
+    expect(w.forks.length).toBe(0)
+    const t0 = w.clock.now()
+    await turn($, w)
+    await advance(w, 400 * M)
+    expect(w.forks.map(f => f.at - t0)).toEqual([50 * M, 100 * M, 150 * M])
+    expect(last(w.status)).toBe('keepalive 3/3 · 已用完')
+  })
+
+  test('autoArm: a -p run is never armed', ZH_AUTO, async ($, on) => {
+    const w = world(on)
+    await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+    await turn($, w)
+    await advance(w, 70 * M)
+    expect(w.forks.length).toBe(0)
+    expect(last(w.status)).toBe(undefined)
+  })
+
+  test('autoArm: off stays off when the mod is loaded again, and so does a cap set by hand', ZH_AUTO, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await keepalive($, 'off')
+    await start($)
+    await turn($, w)
+    await advance(w, 70 * M)
+    expect(w.forks.length).toBe(0)
+    expect(last(w.status)).toBe(undefined)
+    await keepalive($, '7')
+    await start($)
+    expect(last(w.status)).toContain('keepalive 0/7')
+  })
+
+  test('autoArm: after /clear, which fires no session.start, the next turn is kept warm too', ZH_AUTO, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await turn($, w)
+    await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } } as any)
+    await advance(w, 60 * M)
+    expect(w.forks.length).toBe(0)
+    await turn($, w)
+    await advance(w, 50 * M)
+    expect(w.forks.length).toBe(1)
   })
 })
 

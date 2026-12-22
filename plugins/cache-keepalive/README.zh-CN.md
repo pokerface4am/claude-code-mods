@@ -48,7 +48,9 @@ claude plugin install cache-keepalive --marketplace pokerface4am/claude-code-mod
 /keepalive off      关闭
 ```
 
-每个新 session 默认是关的，要你自己开。只要有一轮真正的对话跑完（你回来说了话，或者后台任务唤醒了 session），计数就归零。`/keepalive N` 是设上限、保留已用次数，`+N` 是「再加 N 次」。命令立即执行，回答中途也能输入，所以可以在长任务还没跑完的时候先开好再走开。
+每个新 session 默认是关的，要你自己开。把 `autoArm` 选项打开的话，每个新的交互式 session 一启动就按 `defaultMax` 的次数开好，`/keepalive off` 可以关掉当前这个 session。`claude -p` 不会自动开启。
+
+只要有一轮真正的对话跑完（你回来说了话，或者后台任务唤醒了 session），计数就归零。`/keepalive N` 是设上限、保留已用次数，`+N` 是「再加 N 次」。命令立即执行，回答中途也能输入，所以可以在长任务还没跑完的时候先开好再走开。
 
 按默认设置，N 次能覆盖最长 `N × 50 + 60` 分钟的离开：3 次是三个半小时。
 
@@ -109,7 +111,8 @@ idle compaction 和这个 mod 对同一个问题给的是相反的答案：一�
 
 ## 几道保险
 
-- 每个 session 默认关闭，每次离开最多续 N 次。
+- 除非你打开了 `autoArm`，每个 session 默认关闭；每次离开最多续 N 次。
+- 开着 `autoArm` 时，已经关掉 keepalive 的 session（你关的，或者续命发现 cache 是冷的而自动关的）不会再自动开启，要你手动开或者新开一个 session。
 - 50 分钟从最后一次得到回应的请求算起。发出去却什么都没收到的请求（断网，或者回复还没开始就被打断）没有碰到 cache，所以不改变计时。
 - 续命时发现 cache 是冷的（从 cache 读到的不足一半），会自动关闭：cache 在续命之前就没了，这次续命没读到的部分是按比读取价高得多的价格算的，再续一次还是一样。对话记录里那一行会写出实际的数：从 cache 读到多少、写入多少、没走 cache 的输入多少、输出多少。
 - 续命遇到 API 错误，5 分钟后重试，重试也算一次。
@@ -120,7 +123,7 @@ idle compaction 和这个 mod 对同一个问题给的是相反的答案：一�
 
 mod 是以你的权限运行的代码，所以这里把它碰的东西全部列出来。`claude plugin validate` 会从源码里打印出同一份清单。
 
-- **它会在你离开时发模型请求。** 这就是它的全部功能，每一次都消耗你的用量：整个上下文按 cache 读取价，加几个输出 token。你不在那个 session 里开启，它就不发；开了也最多 N 次。
+- **它会在你离开时发模型请求。** 这就是它的全部功能，每一次都消耗你的用量：整个上下文按 cache 读取价，加几个输出 token。你没在那个 session 里开启、也没打开 `autoArm` 选项，它就不发；开了也最多 N 次。
 - **它会改变 Claude Code 一项设置读出来的值。** mod 加载期间，`idleCompaction` 读出来是 `false`，除非某个设置文件里写了它，或者你把 `disableIdleCompaction` 选项关了。这个值只在读取时被改写，不会写进磁盘。mod 也会读这项设置，用来告诉你它的状态。
 - **它自己不发任何网络请求**，不读写文件，不起进程。
 - **环境变量。** 读 `LANG`、`LC_ALL`、`LC_MESSAGES`，用来选语言。不写任何变量。
@@ -132,9 +135,10 @@ mod 是以你的权限运行的代码，所以这里把它碰的东西全部列�
 
 - `language`（`auto`）：`auto`、`en` 或 `zh`。`auto` 跟随 `LC_ALL` / `LC_MESSAGES` / `LANG`，识别不出时用英文，Windows 上通常就是这个结果。
 - `disableIdleCompaction`（`true`）：装着 mod 的时候，把 Claude Code 的 idle compaction 读成关闭。见 [Idle compaction](#idle-compaction) 一节。
+- `autoArm`（`false`）：每个新的交互式 session 自动开启，次数用 `defaultMax`。这样每个开着没关的 session 都会自己续命，所以只在 cache 能活一小时的情况下打开它，见[什么时候有用，什么时候没用](#什么时候有用什么时候没用)一节。
 - `intervalMinutes`（50）：最后一次请求之后多少分钟续一次。要比 TTL 短。
 - `cacheTtlMinutes`（60）：超过这个时间就不续了。
-- `defaultMax`（3）：`/keepalive on` 用的次数。
+- `defaultMax`（3）：`/keepalive on` 和 `autoArm` 用的次数。
 - `retryMinutes`（5）：续命失败后等多久重试。
 
 ## 开发

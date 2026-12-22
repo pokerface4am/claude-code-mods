@@ -33,6 +33,8 @@ export type Options = {
   retryMinutes: number
   /** Read Claude Code's idle compaction as off while this mod is loaded. */
   disableIdleCompaction: boolean
+  /** Arm an interactive session by itself when it starts, with `defaultMax`. */
+  autoArm: boolean
 }
 
 export const DEFAULTS: Options = {
@@ -41,6 +43,7 @@ export const DEFAULTS: Options = {
   defaultMax: 3,
   retryMinutes: 5,
   disableIdleCompaction: true,
+  autoArm: false,
 }
 
 function positive(raw: unknown, fallback: number): number {
@@ -63,7 +66,18 @@ export function readOptions(raw: PluginOptions | undefined): Options {
     defaultMax: Math.max(1, Math.round(positive(r.defaultMax, DEFAULTS.defaultMax))),
     retryMinutes: positive(r.retryMinutes, DEFAULTS.retryMinutes),
     disableIdleCompaction: flag(r.disableIdleCompaction, DEFAULTS.disableIdleCompaction),
+    autoArm: flag(r.autoArm, DEFAULTS.autoArm),
   }
+}
+
+/**
+ * The plan a session starts with by itself, or null to leave the arming as it is. `held` is the
+ * plan in `$.state`: undefined only when nothing in this process has set it yet. A null there is
+ * somebody's `off`, or a ping that found the cache cold, and a reload of the mod must not undo it.
+ */
+export function autoPlan(o: Options, isInteractive: boolean, held: KeepalivePlan | null | undefined): KeepalivePlan | null {
+  if (!o.autoArm || !isInteractive || held !== undefined) return null
+  return { max: o.defaultMax, used: 0 }
 }
 
 /** The settings.json key that switches Claude Code's idle compaction. */

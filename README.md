@@ -45,7 +45,7 @@ Answer `y` to add the marketplace, pick a scope, and choose a language on the se
 A mod is code that runs with your permissions. Each README lists everything its mod reads, writes and sends; the short version:
 
 - **session-budget** uses your login to read your own usage. While a cap is set it sends one GET to `https://api.anthropic.com/api/oauth/usage` every 5 minutes, the endpoint behind the built-in `/usage`. Claude Code attaches the credential itself and the token never reaches the mod's code. That endpoint is not a documented public API. `/budget poll off` stops it. It makes no other network request.
-- **cache-keepalive** sends model requests while you are away, which is its whole job, and each one draws on your usage. It never does so unless you armed it in that session, and never more than the number of times you gave it. While installed it also makes Claude Code read its `idleCompaction` setting as off, because a summary is what it exists to avoid. No settings file is written, a value you set yourself wins, and the mod's `disableIdleCompaction` option keeps idle compaction on.
+- **cache-keepalive** sends model requests while you are away, which is its whole job, and each one draws on your usage. It never does so unless you armed it in that session or turned its `autoArm` option on (off by default), and never more than the number of times you gave it. While installed it also makes Claude Code read its `idleCompaction` setting as off, because a summary is what it exists to avoid. No settings file is written, a value you set yourself wins, and the mod's `disableIdleCompaction` option keeps idle compaction on.
 
 `claude plugin validate <folder>` prints, from the source, every hook a mod registers and every call it makes.
 

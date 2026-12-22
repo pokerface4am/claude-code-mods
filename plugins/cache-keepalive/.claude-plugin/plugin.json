@@ -1,6 +1,6 @@
 {
   "name": "cache-keepalive",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Keep the session's prompt cache warm while you are away: /keepalive N forks a tiny request every ~50 min, at most N times per idle stretch",
   "author": { "name": "PokerFace4am", "url": "https://x.com/4amPokerFace" },
   "homepage": "https://github.com/pokerface4am/claude-code-mods",
@@ -21,6 +21,12 @@
       "description": "While this mod is installed, Claude Code's idle compaction reads as off, so an idle conversation is kept instead of being replaced by a summary. Nothing is written to your settings files, and a value you wrote there for idleCompaction still wins",
       "default": true
     },
+    "autoArm": {
+      "title": "Arm every new session",
+      "type": "boolean",
+      "description": "Arm keep-alive by itself when an interactive session starts, with the default max pings below, as if you had run /keepalive on. /keepalive off still turns it off for that session. Never in a -p run",
+      "default": false
+    },
     "intervalMinutes": {
       "title": "Ping interval (minutes)",
       "type": "number",
@@ -36,7 +42,7 @@
     "defaultMax": {
       "title": "Default max pings",
       "type": "number",
-      "description": "Max pings per idle stretch when /keepalive is run as `on`",
+      "description": "Max pings per idle stretch when /keepalive is run as `on`, and when sessions are armed by themselves",
       "default": 3
     },
     "retryMinutes": {

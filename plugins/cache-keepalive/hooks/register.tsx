@@ -2,6 +2,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
   applyCommand,
+  autoPlan,
   COLD_RATIO,
   decide,
   describe,
@@ -162,6 +163,8 @@ export const register: Register = (on, rawOptions) => {
     })
     rt.isTurnRunning = false
     rt.retryFrom = null
+    const auto = autoPlan(rt.o, e.isInteractive, (await $.state.get(PLAN)).value)
+    if (auto !== null) await $.state.set(PLAN, auto)
     await reschedule($, rt)
     return next(e)
   })

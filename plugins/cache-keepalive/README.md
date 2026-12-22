@@ -48,7 +48,9 @@ Needs Claude Code 2.1.287 or later in the terminal. To check that mods can load 
 /keepalive off      disarm
 ```
 
-It is off in every new session until you arm it. The count goes back to 0 whenever a real turn completes: you came back and said something, or a background task woke the session. `/keepalive N` sets the cap and keeps the count; `+N` means "N more". The command runs at once, even in the middle of a turn, so you can arm it while a long task is still running and walk away.
+It is off in every new session until you arm it, unless you turn the `autoArm` option on: then every new interactive session starts armed with `defaultMax` pings, and `/keepalive off` turns it off for that session. A `claude -p` run is never armed by itself.
+
+The count goes back to 0 whenever a real turn completes: you came back and said something, or a background task woke the session. `/keepalive N` sets the cap and keeps the count; `+N` means "N more". The command runs at once, even in the middle of a turn, so you can arm it while a long task is still running and walk away.
 
 With the defaults, N pings cover an absence of up to `N × 50 + 60` minutes: 3 pings cover three and a half hours.
 
@@ -109,7 +111,8 @@ One thing I have not done is leave a 200K-token session idle for an hour on a fr
 
 ## The safety valves
 
-- Off by default in every session, and never more than N pings per absence.
+- Off by default in every session unless you turned `autoArm` on, and never more than N pings per absence.
+- With `autoArm` on, a session that switched keep-alive off (you did, or a cold ping did) is not armed again until you arm it or start a new one.
 - The 50 minutes count from the last request that got a response. A request that went out and got nothing back (a dropped connection, an interrupt before the reply began) did not touch the cache, so it does not move the timer.
 - A ping that finds the cache cold (under half the prompt served from cache) switches keep-alive off: the cache was gone before the ping, so the ping paid for the context at far more than the read price, and the next one would too. Its line in the transcript gives the counts: read from cache, written, sent uncached, generated.
 - A ping that fails with an API error is retried after 5 minutes, and the retry counts against the cap.
@@ -120,7 +123,7 @@ One thing I have not done is leave a 200K-token session idle for an hour on a fr
 
 A mod is code that runs with your permissions, so here is all of it. `claude plugin validate` prints the same list from the source.
 
-- **It sends model requests while you are away.** That is the whole point, and each one draws on your usage: the context at cache-read price plus a few output tokens. Never unless you armed it in that session, and at most N times.
+- **It sends model requests while you are away.** That is the whole point, and each one draws on your usage: the context at cache-read price plus a few output tokens. Never unless you armed it in that session or turned the `autoArm` option on, and at most N times.
 - **It changes how one Claude Code setting reads.** `idleCompaction` reads as `false` while the mod is loaded, unless a settings file sets it or you turn the `disableIdleCompaction` option off. The value is rewritten as it is read and never written to disk. The mod also reads that setting, to tell you its state.
 - **No network request of its own**, no file access, no process.
 - **Environment variables.** Reads `LANG`, `LC_ALL` and `LC_MESSAGES`, to pick the language. Writes none.
@@ -132,9 +135,10 @@ In `/config`, or on the screen shown at install:
 
 - `language` (`auto`): `auto`, `en` or `zh`. `auto` follows `LC_ALL` / `LC_MESSAGES` / `LANG` and falls back to English, which is what Windows gets.
 - `disableIdleCompaction` (`true`): read Claude Code's idle compaction as off while the mod is installed. See [Idle compaction](#idle-compaction).
+- `autoArm` (`false`): arm every new interactive session by itself, with `defaultMax` pings. Each session you leave open then pings on its own, so turn it on only where the one-hour cache applies; see [When it helps and when it does not](#when-it-helps-and-when-it-does-not).
 - `intervalMinutes` (50): minutes after the last request before a ping. Keep it under the TTL.
 - `cacheTtlMinutes` (60): past this age the mod does not ping.
-- `defaultMax` (3): the cap `/keepalive on` uses.
+- `defaultMax` (3): the cap `/keepalive on` and `autoArm` use.
 - `retryMinutes` (5): wait before retrying a failed ping.
 
 ## Development

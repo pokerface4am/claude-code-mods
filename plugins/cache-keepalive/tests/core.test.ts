@@ -2,6 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import {
   applyCommand,
+  autoPlan,
   decide,
   DEFAULTS,
   describe as describeState,
@@ -72,6 +73,28 @@ describe('readOptions', () => {
     expect(readOptions({ disableIdleCompaction: 'nonsense' }).disableIdleCompaction).toBe(true)
     expect(readOptions({ disableIdleCompaction: false }).disableIdleCompaction).toBe(false)
     expect(readOptions({ disableIdleCompaction: 'false' }).disableIdleCompaction).toBe(false)
+  })
+})
+
+describe('autoPlan', () => {
+  const ON = { ...DEFAULTS, autoArm: true, defaultMax: 4 }
+
+  test('autoArm is off unless it is set to true', () => {
+    expect(DEFAULTS.autoArm).toBe(false)
+    expect(readOptions({ autoArm: 'nonsense' }).autoArm).toBe(false)
+    expect(readOptions({ autoArm: true }).autoArm).toBe(true)
+    expect(readOptions({ autoArm: 'true' }).autoArm).toBe(true)
+  })
+
+  test('arms an interactive session nothing has armed or disarmed yet, with the default max', () => {
+    expect(autoPlan(ON, true, undefined)).toEqual({ max: 4, used: 0 })
+    expect(autoPlan(DEFAULTS, true, undefined)).toBe(null)
+    expect(autoPlan(ON, false, undefined)).toBe(null)
+  })
+
+  test('leaves an existing arming, and an off, as they are', () => {
+    expect(autoPlan(ON, true, { max: 9, used: 2 })).toBe(null)
+    expect(autoPlan(ON, true, null)).toBe(null)
   })
 })
 
