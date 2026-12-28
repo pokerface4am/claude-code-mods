@@ -51,6 +51,7 @@ Window names are `5h`, and `week` / `wk` / `7d`. The status line reads `budget 5
 | `/fork` | The new session inherits the parent's remaining allowance (the same line); after that the two are independent |
 | `/clear` | The cap follows into the new conversation |
 | Resume | The cap comes back from the mod's store |
+| Another session swapped into the same window (`/resume`, or a mod that switches sessions) | That session's own cap applies, or none; the status line follows at once, so it never shows the cap of the session you left |
 
 ## Where the readings come from
 

@@ -85,7 +85,17 @@ function world(on: On, init: Partial<World> & { store?: Record<string, unknown> 
   on('prompt.submit', ($, e) => ({ text: e.text }))
   on('agent.spawn', () => ({ model: 'haiku' }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.end', ($, e) => ({ sessionId: e.sessionId }))
+  // A swap is the engine's own to make; a test moves `sid` and lets the mod hear of the load.
+  on('session.load', () => ({ skip: 'the test kit swaps no conversation' }))
   return w
+}
+
+/** The conversation is swapped for another session's, as a resume or another mod's switch does it. */
+async function swapTo($: any, w: World, id: string): Promise<void> {
+  await $.session.end({ reason: 'resume', sessionId: w.sid, resume: { id: w.sid } })
+  w.sid = id
+  await $.session.load({ id })
 }
 
 async function step($: any, index = 0) {
@@ -106,6 +116,28 @@ const usageJson = (fiveHour: number, sevenDay = 57) =>
     seven_day: { utilization: sevenDay, resets_at: AT7 },
     limits: [],
   })
+
+describe('session-budget across sessions', () => {
+  test('a cap is its session\'s: swapped to a session with none the line is cleared, and back it is drawn again', ZH, async ($, on) => {
+    const w = world(on)
+    await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
+    await budget($, '5h<=70')
+    expect(w.status.at(-1)).toContain('10/70')
+
+    // Before, the line went on showing 10/70 over a session with no cap at all.
+    await swapTo($, w, 'sess-b')
+    expect(w.status.at(-1)).toBe(undefined)
+    expect(await budget($, '')).toContain('未设上限')
+    // and no turn of that session is held to the other's cap
+    w.readings = [{ kind: 'five_hour', percentUsed: 90, resetsAt: AT5 }, { kind: 'seven_day', percentUsed: 57, resetsAt: AT7 }]
+    expect((await step($)).answer).toBe('model answer')
+    expect(w.status.at(-1)).toBe(undefined)
+
+    await swapTo($, w, 'sess-a')
+    expect(w.status.at(-1)).toContain('90/70')
+    expect((await step($)).answer).toContain('已触顶')
+  })
+})
 
 describe('session-budget hooks', () => {
   test('a change prints nothing and confirms by toast; show prints two lines', ZH, async ($, on) => {

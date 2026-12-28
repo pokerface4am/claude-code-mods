@@ -170,7 +170,12 @@ async function sampleCost($: EngineInterface, headers?: readonly Reading[]): Pro
 async function check($: EngineInterface, given?: readonly Reading[], extra = 0): Promise<WindowState[]> {
   const readings = given ?? (await readingsNow($))
   const state = await current($)
-  if (!state.record) return []
+  if (!state.record) {
+    // No cap on this session: the line must not go on showing the cap of the session the window
+    // held before a swap, which would read as a cap that is not there.
+    if (!hasFaulted) $.ui.status(undefined)
+    return []
+  }
   const before = state.record.budget
   const budget = normalize(before, readings)
   if (budget !== before) await save($, budget, before)
@@ -401,6 +406,19 @@ export const register: Register = (on, options) => {
     }
     return next(e)
   })
+
+  // A swap (a resume, a switch another mod makes) fires no session.start: the cap of the session
+  // swapped in is taken up, and the line redrawn, at once. The swap itself is never held up.
+  on('session.load', async ($, e, next) => {
+    const swapped = await next(e)
+    try {
+      await check($)
+      syncPoll($)
+    } catch (err) {
+      await fault($, err)
+    }
+    return swapped
+  }).catch(($, e, next) => next(e))
 
   on('session.append', async ($, e, next) => {
     const stored = await next(e)

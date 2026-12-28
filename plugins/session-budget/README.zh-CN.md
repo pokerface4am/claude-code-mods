@@ -51,6 +51,7 @@ claude plugin install session-budget --marketplace pokerface4am/claude-code-mods
 | `/fork` | 新 session 继承父 session 的剩余额度（同一条线），之后两边独立 |
 | `/clear` | 上限跟到新的对话里 |
 | resume | 从 mod 的存储里恢复上限 |
+| 同一个窗口里换成另一个 session（`/resume`，或者会切换 session 的 mod） | 用那个 session 自己的上限，没设过就没有；状态栏立刻跟着变，不会继续显示你离开的那个 session 的上限 |
 
 ## 读数从哪来
 
