@@ -22,7 +22,7 @@ claude plugin install session-budget --marketplace pokerface4am/claude-code-mods
 
 Answer `y` to add the marketplace, pick a scope, and choose a language on the settings screen. If you installed from a shell while a session was open, run `/reload-plugins` in that session.
 
-Needs Claude Code 2.1.287 or later in the terminal. To check that mods can load on your machine, run `claude plugin test` in any folder that holds no mod: `no hooks module to load` means they can.
+Needs Claude Code 2.1.358 or later in the terminal, and `plugin.json` asks for it. Since 0.4.1 the mod hooks an event, `session.load`, that older builds do not have (2.1.310 is one that lacks it), and a build refuses a whole mod that names an event it does not know. To check that mods can load on your machine, run `claude plugin test` in any folder that holds no mod: `no hooks module to load` means they can.
 
 ## Usage
 

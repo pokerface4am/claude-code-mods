@@ -40,8 +40,7 @@ claude plugin install session-todo --marketplace pokerface4am/claude-code-mods
 
 ## 装之前
 
-- **版本。** 终端版 Claude Code 2.1.287 或更新。两个 mod 都在 Windows 上的 2.1.327 测试过。
-- **session-todo 要更新的版本。** Claude Code 2.1.358 或更新，它是在这个版本上开发和测试的。原因写在它自己的 README 里。
+- **版本。** 终端版 Claude Code 2.1.358 或更新。三个 mod 都在 Windows 上的这个版本测试过，各自的 `plugin.json` 里声明的最低版本也是它。它们用到了 `session.load` 这个事件，旧版本没有（2.1.310 就没有），而一个版本遇到 mod 里有它不认识的事件名，会拒绝加载整个 mod。加载不了的话，先更新 Claude Code。
 - **先确认本机能加载 mod。** 在任意一个没有 mod 的目录里跑 `claude plugin test`，输出 `no hooks module to load` 就是可以。装好之后，`/plugin` 页面的标签栏下面会有一行暗色的字，写着正在生效的 mod 的数量和名字。
 - **公司账号。** 组织可以设置成只允许它自己管理的 mod。如果你的组织这么设了，这两个加载不了。
 - **macOS 和 Linux。** 各平台跑的是同一份代码，只有 session-budget 里的一条路径例外（`/fork` 时读超大对话记录的尾部）。那条路径有单元测试，但没有在真的 Mac 或 Linux 机器上跑过。session-todo 两种路径写法都处理，单元测试也都覆盖，但它同样只在 Windows 上跑过。欢迎反馈。

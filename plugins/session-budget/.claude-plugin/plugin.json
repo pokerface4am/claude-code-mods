@@ -1,11 +1,12 @@
 {
   "name": "session-budget",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Cap how much of the account's 5h / weekly usage one session may use; soft-stops the session at the cap",
   "author": { "name": "PokerFace4am", "url": "https://x.com/4amPokerFace" },
   "homepage": "https://github.com/pokerface4am/claude-code-mods",
   "repository": "https://github.com/pokerface4am/claude-code-mods",
   "license": "MIT",
+  "engines": { "claude-code": ">=2.1.358" },
   "userConfig": {
     "language": {
       "title": "Language",

@@ -40,8 +40,7 @@ Answer `y` to add the marketplace, pick a scope, and choose a language on the se
 
 ## Before you install
 
-- **Version.** Claude Code 2.1.287 or later in the terminal. Both mods are tested on 2.1.327 on Windows.
-- **session-todo needs a newer build.** Claude Code 2.1.358 or later, the version it was built and tested on. Its README says why.
+- **Version.** Claude Code 2.1.358 or later in the terminal. All three mods are tested on that version, on Windows, and each `plugin.json` asks for it. They hook an event, `session.load`, that older builds do not have (2.1.310 is one that lacks it), and a build refuses a whole mod that names an event it does not know. If a mod does not load, update Claude Code first.
 - **Check that mods can load.** Run `claude plugin test` in any folder that holds no mod. `no hooks module to load` means they can. After installing, `/plugin` shows a dim line under its tabs with the count and names of the active mods.
 - **Work accounts.** An organization can allow only the mods it manages. If yours does, these will not load.
 - **macOS and Linux.** The code is the same on every platform except one path in session-budget (reading the tail of a very large transcript on `/fork`), which is covered by unit tests and has not been run on a real Mac or Linux machine. session-todo handles both ways of writing a path and its unit tests cover both, but it too has only been run on Windows. Reports are welcome.

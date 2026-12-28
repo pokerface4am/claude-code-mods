@@ -22,7 +22,7 @@ claude plugin install session-budget --marketplace pokerface4am/claude-code-mods
 
 按 `y` 添加市场，选作用域，然后在设置界面把语言选成 `zh`（Windows 上 `auto` 会落到英文）。如果是开着 session 时从 shell 装的，在那个 session 里跑一次 `/reload-plugins`。
 
-需要终端版 Claude Code 2.1.287 或更新。想确认本机能不能加载 mod：在任意一个没有 mod 的目录里跑 `claude plugin test`，输出 `no hooks module to load` 就是可以。
+需要终端版 Claude Code 2.1.358 或更新，`plugin.json` 里声明的最低版本也是它。从 0.4.1 起这个 mod 用到了 `session.load` 这个事件，旧版本没有（2.1.310 就没有），而一个版本遇到 mod 里有它不认识的事件名，会拒绝加载整个 mod。想确认本机能不能加载 mod：在任意一个没有 mod 的目录里跑 `claude plugin test`，输出 `no hooks module to load` 就是可以。
 
 ## 用法
 
