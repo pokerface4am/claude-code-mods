@@ -50,6 +50,8 @@ claude plugin install cache-keepalive --marketplace pokerface4am/claude-code-mod
 
 每个新 session 默认是关的，要你自己开。把 `autoArm` 选项打开的话，每个新的交互式 session 一启动就按 `defaultMax` 的次数开好，`/keepalive off` 可以关掉当前这个 session。`claude -p` 不会自动开启。
 
+用 `/keepalive` 设的次数属于你设置时所在的那个 session，并且存在磁盘上。在同一个窗口里换成另一个 session 的对话（`/resume`，或者某个会切换 session 的 mod），那个 session 用它自己的设置，没设过就用 `autoArm` 的默认值；切回来，或者把 Claude Code 完全关掉、过几天再恢复这个 session，它的次数还是你当时设的。`/keepalive off` 也一样会被记住：你关掉过的 session 不会被悄悄重新开启。每次换对话都从 0 重新计数，并且在换进来的对话跑完一轮之前不会续命，因为在那之前不知道它的 cache 是什么状态。30 天没动过的设置会被清掉。
+
 只要有一轮真正的对话跑完（你回来说了话，或者后台任务唤醒了 session），计数就归零。`/keepalive N` 是设上限、保留已用次数，`+N` 是「再加 N 次」。命令立即执行，回答中途也能输入，所以可以在长任务还没跑完的时候先开好再走开。
 
 按默认设置，N 次能覆盖最长 `N × 50 + 60` 分钟的离开：3 次是三个半小时。
@@ -112,7 +114,7 @@ idle compaction 和这个 mod 对同一个问题给的是相反的答案：一�
 ## 几道保险
 
 - 除非你打开了 `autoArm`，每个 session 默认关闭；每次离开最多续 N 次。
-- 开着 `autoArm` 时，已经关掉 keepalive 的 session（你关的，或者续命发现 cache 是冷的而自动关的）不会再自动开启，要你手动开或者新开一个 session。
+- 开着 `autoArm` 时，你关掉过 keepalive 的 session 不会再自动开启，要你手动开。续命发现 cache 是冷的而自动关掉的，会一直关到你手动开、切到别的 session 再切回来、或者重启为止：那次关闭只管这一次离开，不算你的设置。
 - 50 分钟从最后一次得到回应的请求算起。发出去却什么都没收到的请求（断网，或者回复还没开始就被打断）没有碰到 cache，所以不改变计时。
 - 续命时发现 cache 是冷的（从 cache 读到的不足一半），会自动关闭：cache 在续命之前就没了，这次续命没读到的部分是按比读取价高得多的价格算的，再续一次还是一样。对话记录里那一行会写出实际的数：从 cache 读到多少、写入多少、没走 cache 的输入多少、输出多少。
 - 续命遇到 API 错误，5 分钟后重试，重试也算一次。

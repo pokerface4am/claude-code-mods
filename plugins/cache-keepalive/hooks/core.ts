@@ -75,6 +75,36 @@ export function readOptions(raw: PluginOptions | undefined): Options {
  * plan in `$.state`: undefined only when nothing in this process has set it yet. A null there is
  * somebody's `off`, or a ping that found the cache cold, and a reload of the mod must not undo it.
  */
+/** The key a session's own setting is kept under in the store. */
+export const KEPT_PREFIX = 'plan:'
+/** A setting untouched this long belongs to a session the engine has cleaned up by now. */
+export const KEPT_STALE_MS = 30 * 24 * 60 * MINUTE_MS
+
+/**
+ * What the person set for one session with /keepalive, kept in the store: it outlives the
+ * conversation's swap for another's (which empties `$.state`) and the process. `max` 0 is off.
+ */
+export type Kept = { max: number; updatedAt: number }
+
+/** What to keep of a plan: its cap alone. The count belongs to one idle stretch. */
+export function keptOf(plan: KeepalivePlan | null, now: number): Kept {
+  return { max: plan?.max ?? 0, updatedAt: now }
+}
+
+/**
+ * The plan a session starts or is swapped in with: what the person set for it, a cap or off;
+ * where they set nothing, the arming by itself. Never the count: a swap begins a new idle stretch.
+ */
+export function planFor(kept: Kept | undefined, o: Options, isInteractive: boolean): KeepalivePlan | null {
+  if (kept === undefined) return autoPlan(o, isInteractive, undefined)
+  return kept.max > 0 ? { max: kept.max, used: 0 } : null
+}
+
+export function isStale(kept: unknown, now: number): boolean {
+  const at = (kept as Partial<Kept> | undefined)?.updatedAt
+  return typeof at !== 'number' || now - at > KEPT_STALE_MS
+}
+
 export function autoPlan(o: Options, isInteractive: boolean, held: KeepalivePlan | null | undefined): KeepalivePlan | null {
   if (!o.autoArm || !isInteractive || held !== undefined) return null
   return { max: o.defaultMax, used: 0 }

@@ -27,6 +27,8 @@ type World = {
   env: Record<string, string | undefined>
   /** What the settings files hold, merged: the engine's own answer to settings.read. */
   settings: Record<string, unknown>
+  /** The session the process holds; a swap changes it with no session.start. */
+  sid: string
 }
 
 /** The language a test runs in; without either, the mod is on `auto`. */
@@ -40,9 +42,14 @@ const warm = (): Fork => ({ isAnswered: true, text: '.', usage: { ...ZERO, input
 const cold = (): Fork => ({ isAnswered: true, text: '.', usage: { ...ZERO, output_tokens: 1, cache_creation_input_tokens: 90_000 } })
 const failing = (): Fork => ({ isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded' as const, usage: ZERO })
 
-function world(on: On, env: Record<string, string | undefined> = {}): World {
-  const w: World = { reply: 'answer', firstPieceAfterMs: 0, forks: [], logs: [], status: [], registered: [], clock: undefined as unknown as ReturnType<typeof mock.clock>, answer: warm, env, settings: {} }
+function world(on: On, env: Record<string, string | undefined> = {}, kept: Record<string, unknown> = {}): World {
+  const w: World = { reply: 'answer', firstPieceAfterMs: 0, forks: [], logs: [], status: [], registered: [], clock: undefined as unknown as ReturnType<typeof mock.clock>, answer: warm, env, settings: {}, sid: 's1' }
   w.clock = mock.clock(on, { now: T0 })
+  // The store outlives the process: `kept` is what an earlier run of the mod left in it.
+  mock.store(on, kept)
+  on('session.id', () => ({ value: w.sid }))
+  // A swap is the engine's own to make; the test moves the session and lets the mod hear of it.
+  on('session.load', () => ({ skip: 'the test kit swaps no conversation' }))
   on('env.get', ($, e) => ({ value: w.env[e.name] }))
   on('settings.read', () => ({ value: w.settings }))
   on('command.register', ($, e) => (w.registered.push(e), { value: { command: e.name } }))
@@ -110,6 +117,13 @@ async function failedTurn($: any, w: World, reply: Exclude<Reply, 'answer'>, rea
 }
 
 const start = ($: any) => $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
+
+/** The conversation is swapped for another session's, as a resume or another mod's switch does it: an end, then the load. */
+async function swapTo($: any, w: World, id: string): Promise<void> {
+  await $.session.end({ reason: 'resume', sessionId: w.sid, resume: { id: w.sid } })
+  w.sid = id
+  await $.session.load({ id })
+}
 const last = <T,>(xs: T[]): T | undefined => xs[xs.length - 1]
 
 describe('cache-keepalive hooks', () => {
@@ -413,6 +427,73 @@ describe('cache-keepalive arming by itself', () => {
     await turn($, w)
     await advance(w, 50 * M)
     expect(w.forks.length).toBe(1)
+  })
+})
+
+describe('cache-keepalive across sessions', () => {
+  test('a cap set by hand is its session\'s: another session swapped in takes its own, and it is back with its session', ZH_AUTO, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await keepalive($, '7')
+    expect(last(w.status)).toContain('keepalive 0/7')
+    // another session, never set: the arming by itself, not the 7 of the session left
+    await swapTo($, w, 's2')
+    expect(last(w.status)).toBe('keepalive 0/3 · 等第一轮结束')
+    await keepalive($, 'off')
+    expect(last(w.status)).toBe(undefined)
+    await swapTo($, w, 's1')
+    expect(last(w.status)).toBe('keepalive 0/7 · 等第一轮结束')
+    // off was that session's too: coming back does not arm it again
+    await swapTo($, w, 's2')
+    expect(last(w.status)).toBe(undefined)
+  })
+
+  test('after a swap nothing is pinged until a turn of the conversation swapped in has run', ZH_AUTO, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await turn($, w)
+    await advance(w, 30 * M)
+    // 20 minutes before the ping that was due for the session left
+    await swapTo($, w, 's2')
+    await advance(w, 180 * M)
+    expect(w.forks.length).toBe(0)
+    const t0 = w.clock.now()
+    await turn($, w)
+    await advance(w, 60 * M)
+    expect(w.forks.map(f => f.at - t0)).toEqual([50 * M])
+  })
+
+  test('a spent count is the idle stretch\'s, not the session\'s: back in a session, its cap is whole again', ZH, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await keepalive($, '1')
+    await turn($, w)
+    await advance(w, 60 * M)
+    expect(last(w.status)).toBe('keepalive 1/1 · 已用完')
+    await swapTo($, w, 's2')
+    expect(last(w.status)).toBe(undefined)
+    await swapTo($, w, 's1')
+    expect(last(w.status)).toBe('keepalive 0/1 · 等第一轮结束')
+  })
+
+  test('what was set for a session is still its when the process is gone and the session is resumed', ZH_AUTO, async ($, on) => {
+    const w = world(on, {}, { 'plan:s1': { max: 7, updatedAt: T0 - 5 * 24 * 60 * M }, 'plan:s9': { max: 0, updatedAt: T0 - 5 * 24 * 60 * M } })
+    await start($)
+    expect(last(w.status)).toBe('keepalive 0/7 · 等第一轮结束')
+    // a session the person switched it off for stays off, armed by itself or not
+    await swapTo($, w, 's9')
+    expect(last(w.status)).toBe(undefined)
+  })
+
+  test('a rewind or a refused swap leaves the same session: its plan and its anchor stand', ZH, async ($, on) => {
+    const w = world(on)
+    await start($)
+    await keepalive($, '2')
+    const t0 = w.clock.now()
+    await turn($, w)
+    await $.session.load({ id: 's1' })
+    await advance(w, 50 * M)
+    expect(w.forks.map(f => f.at - t0)).toEqual([50 * M])
   })
 })
 

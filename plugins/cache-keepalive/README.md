@@ -50,6 +50,8 @@ Needs Claude Code 2.1.287 or later in the terminal. To check that mods can load 
 
 It is off in every new session until you arm it, unless you turn the `autoArm` option on: then every new interactive session starts armed with `defaultMax` pings, and `/keepalive off` turns it off for that session. A `claude -p` run is never armed by itself.
 
+What you set with `/keepalive` belongs to the session you set it in, and is kept on disk. Swap the conversation for another session's in the same window (`/resume`, or a mod that switches sessions) and that session takes its own setting, or the `autoArm` default where you never set one; come back, or quit Claude Code and resume the session another day, and its cap is what you left it at. `/keepalive off` is kept the same way: a session you switched it off for is not armed again behind your back. A swap always starts a fresh count, and no ping is sent until a turn of the conversation swapped in has run: nothing is known of its cache before that. A setting left untouched for 30 days is dropped.
+
 The count goes back to 0 whenever a real turn completes: you came back and said something, or a background task woke the session. `/keepalive N` sets the cap and keeps the count; `+N` means "N more". The command runs at once, even in the middle of a turn, so you can arm it while a long task is still running and walk away.
 
 With the defaults, N pings cover an absence of up to `N × 50 + 60` minutes: 3 pings cover three and a half hours.
@@ -112,7 +114,7 @@ One thing I have not done is leave a 200K-token session idle for an hour on a fr
 ## The safety valves
 
 - Off by default in every session unless you turned `autoArm` on, and never more than N pings per absence.
-- With `autoArm` on, a session that switched keep-alive off (you did, or a cold ping did) is not armed again until you arm it or start a new one.
+- With `autoArm` on, a session you switched keep-alive off for is not armed again until you arm it. One a cold ping switched off stays off until you arm it, swap to another session and back, or restart: that stop is for the absence, not a setting of yours.
 - The 50 minutes count from the last request that got a response. A request that went out and got nothing back (a dropped connection, an interrupt before the reply began) did not touch the cache, so it does not move the timer.
 - A ping that finds the cache cold (under half the prompt served from cache) switches keep-alive off: the cache was gone before the ping, so the ping paid for the context at far more than the read price, and the next one would too. Its line in the transcript gives the counts: read from cache, written, sent uncached, generated.
 - A ping that fails with an API error is retried after 5 minutes, and the retry counts against the cap.

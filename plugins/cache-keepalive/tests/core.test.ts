@@ -8,9 +8,13 @@ import {
   describe as describeState,
   hitOf,
   isAnswered,
+  isStale,
+  KEPT_STALE_MS,
+  keptOf,
   MINUTE_MS,
   parseArgs,
   pingReport,
+  planFor,
   readOptions,
   isIdleCompactionOn,
   shouldTurnIdleCompactionOff,
@@ -260,5 +264,30 @@ describe('how idle compaction reads with the mod loaded', () => {
     expect(isIdleCompactionOn(true, true)).toBe(true)
     expect(isIdleCompactionOn(true, false)).toBe(false)
     expect(isIdleCompactionOn(false, false)).toBe(false)
+  })
+})
+
+describe('cache-keepalive: what a session keeps', () => {
+  const AUTO = { ...DEFAULTS, autoArm: true, defaultMax: 3 }
+
+  test('a session takes what was set for it; where nothing was, the arming by itself', () => {
+    expect(planFor({ max: 7, updatedAt: 1 }, AUTO, true)).toEqual({ max: 7, used: 0 })
+    // off is a setting too: it is not armed again behind the person's back
+    expect(planFor({ max: 0, updatedAt: 1 }, AUTO, true)).toBeNull()
+    expect(planFor(undefined, AUTO, true)).toEqual({ max: 3, used: 0 })
+    expect(planFor(undefined, AUTO, false)).toBeNull()
+    expect(planFor(undefined, DEFAULTS, true)).toBeNull()
+  })
+
+  test('the cap is kept, the count is not', () => {
+    expect(keptOf({ max: 5, used: 4 }, 100)).toEqual({ max: 5, updatedAt: 100 })
+    expect(keptOf(null, 100)).toEqual({ max: 0, updatedAt: 100 })
+  })
+
+  test('a setting untouched for a month is stale, and so is anything that is no setting', () => {
+    expect(isStale({ max: 5, updatedAt: 1000 }, 1000 + KEPT_STALE_MS)).toBe(false)
+    expect(isStale({ max: 5, updatedAt: 1000 }, 1001 + KEPT_STALE_MS)).toBe(true)
+    expect(isStale(undefined, 5)).toBe(true)
+    expect(isStale({ max: 5 }, 5)).toBe(true)
   })
 })

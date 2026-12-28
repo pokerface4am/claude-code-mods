@@ -2,7 +2,6 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import {
   applyCommand,
-  autoPlan,
   COLD_RATIO,
   decide,
   describe,
@@ -10,17 +9,21 @@ import {
   IDLE_COMPACTION_KEY,
   isAnswered,
   isIdleCompactionOn,
+  isStale,
+  KEPT_PREFIX,
+  keptOf,
   MINUTE_MS,
   minutes,
   parseArgs,
   pingReport,
   PING_PROMPT,
+  planFor,
   readOptions,
   shortText,
   shouldTurnIdleCompactionOff,
   statusText,
 } from './core'
-import type { Decision, Options, Situation } from './core'
+import type { Decision, Kept, Options, Situation } from './core'
 import { fixedLang, langOfLocale, messages } from './messages'
 import type { Lang, Messages } from './messages'
 import type { KeepalivePlan } from '../types'
@@ -39,6 +42,10 @@ type Runtime = {
   isTurnRunning: boolean
   isPinging: boolean
   retryFrom: number | null
+  /** The session the plan in `$.state` is for; another id after a swap means that state is another conversation's. */
+  sessionId: string
+  /** Whether a person is at the prompt: a -p run is never armed by itself. */
+  isInteractive: boolean
 }
 
 async function situation($: EngineInterface, rt: Runtime): Promise<Situation> {
@@ -125,13 +132,54 @@ async function pingOnce($: EngineInterface, rt: Runtime): Promise<void> {
   }
 }
 
+/**
+ * Takes up the plan of the session this window holds now: what the person set for that session,
+ * else the arming by itself. `$.state` is the conversation's and is emptied when the conversation
+ * is swapped for another's, with no `session.start` after it, so the plan is put there anew.
+ */
+async function adopt($: EngineInterface, rt: Runtime): Promise<void> {
+  rt.sessionId = await $.session.id()
+  const key = KEPT_PREFIX + rt.sessionId
+  const kept = (await $.store.get(key)) as Kept | undefined
+  await $.state.set(PLAN, planFor(kept, rt.o, rt.isInteractive))
+  // Taken up again, it is in use: the pruning counts from now.
+  if (kept !== undefined) await $.store.set(key, { ...kept, updatedAt: await $.clock.now() })
+}
+
+/**
+ * The conversation was swapped for another session's (a resume, a /clear, a switch another mod
+ * made). Nothing is known of that session's cache until a turn of it runs, so no ping is due;
+ * its own plan is taken up and the status line says what holds now.
+ */
+async function afterSwap($: EngineInterface, rt: Runtime): Promise<void> {
+  if ((await $.session.id()) === rt.sessionId) return
+  stopTimers(rt)
+  rt.isTurnRunning = false
+  rt.retryFrom = null
+  await $.state.set(LAST, null)
+  await adopt($, rt)
+  await reschedule($, rt)
+}
+
+/** Drops the settings of sessions long gone, so the store does not grow for ever. */
+async function prune($: EngineInterface): Promise<void> {
+  const now = await $.clock.now()
+  for (const key of await $.store.keys()) {
+    if (key.startsWith(KEPT_PREFIX) && isStale(await $.store.get(key), now)) await $.store.delete(key)
+  }
+}
+
 /** Runs one /keepalive: applies the arguments, re-arms, and answers one line (the full state for a bare /keepalive). */
 async function runCommand($: EngineInterface, rt: Runtime, args: string): Promise<string> {
   const cmd = parseArgs(rt.t, args, rt.o.defaultMax)
   if (cmd.kind === 'help') return `${cmd.error}\n${rt.t.usage}`
   if (cmd.kind !== 'status') {
     const before = await situation($, rt)
-    await $.state.set(PLAN, applyCommand(before.plan, cmd))
+    const plan = applyCommand(before.plan, cmd)
+    await $.state.set(PLAN, plan)
+    // What the person asks for is this session's from now on: back with it after a swap or a restart.
+    rt.sessionId = await $.session.id()
+    await $.store.set(KEPT_PREFIX + rt.sessionId, keptOf(plan, before.now))
   }
   const d = await reschedule($, rt)
   const s = await situation($, rt)
@@ -151,6 +199,8 @@ export const register: Register = (on, rawOptions) => {
     isTurnRunning: false,
     isPinging: false,
     retryFrom: null,
+    sessionId: '',
+    isInteractive: false,
   }
 
   on('session.start', async ($, e, next) => {
@@ -163,11 +213,21 @@ export const register: Register = (on, rawOptions) => {
     })
     rt.isTurnRunning = false
     rt.retryFrom = null
-    const auto = autoPlan(rt.o, e.isInteractive, (await $.state.get(PLAN)).value)
-    if (auto !== null) await $.state.set(PLAN, auto)
+    rt.isInteractive = e.isInteractive
+    // A plan `$.state` still holds is this conversation's own: the mod was loaded again mid-session.
+    if ((await $.state.get(PLAN)).value === undefined) await adopt($, rt)
+    else rt.sessionId = await $.session.id()
     await reschedule($, rt)
+    await prune($).catch(() => undefined)
     return next(e)
   })
+
+  // A swap fires no session.start. The swap itself is never held up: should this fail, it goes on as asked.
+  on('session.load', async ($, e, next) => {
+    const swapped = await next(e)
+    await afterSwap($, rt).catch(() => undefined)
+    return swapped
+  }).catch(($, e, next) => next(e))
 
   on('session.end', async ($, e, next) => {
     stopTimers(rt)
