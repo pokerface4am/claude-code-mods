@@ -290,7 +290,7 @@ async function addTopic($: EngineInterface, rt: Runtime, rawTitle: string): Prom
  * What the pane's own field takes, and the line that says what became of it. While the pane holds
  * the keys, a `/todo …` line a person means for the prompt lands in this field: it is taken as
  * that command, never kept as a topic named after it. A title that only opens with the command's
- * name ("/todo 开发") is still a title.
+ * name ("/todo 改版") is still a title.
  */
 async function typedInField($: EngineInterface, rt: Runtime, value: string): Promise<string | null> {
   const typed = /^\/todo(?:\s+([\s\S]*))?$/.exec(value.trim())

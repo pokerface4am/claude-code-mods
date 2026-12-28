@@ -250,11 +250,11 @@ describe('session-todo hooks', () => {
     await ui.input({ key: 'new', text: '/todo' })
     expect(titles(w)).toBe('真正的标题')
     // a title that only opens with the command's name is a title
-    await ui.input({ key: 'new', text: '/todo 开发' })
-    expect(titles(w)).toBe('/todo 开发,真正的标题')
+    await ui.input({ key: 'new', text: '/todo 改版' })
+    expect(titles(w)).toBe('/todo 改版,真正的标题')
     await ui.input({ key: 'new', text: '/todo close' })
     expect(w.closes).toBe(1)
-    expect(titles(w)).toBe('/todo 开发,真正的标题')
+    expect(titles(w)).toBe('/todo 改版,真正的标题')
     await ui.unmount()
   })
 
@@ -266,14 +266,14 @@ describe('session-todo hooks', () => {
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: `card:${id}` })
 
-    await ui.input({ key: `next:${id}`, text: '先跑回测\n再写结论' })
-    expect(boardOf(w).cards[0]!.next).toBe('先跑回测\n再写结论')
+    await ui.input({ key: `next:${id}`, text: '先写提纲\n再补例子' })
+    expect(boardOf(w).cards[0]!.next).toBe('先写提纲\n再补例子')
 
     // typed and left there: two seconds later the file has it
-    await ui.input({ key: `progress:${id}`, text: '数据已拉完', kind: 'change' })
+    await ui.input({ key: `progress:${id}`, text: '初稿写完了', kind: 'change' })
     expect(boardOf(w).cards[0]!.progress).toBe('')
     await w.clock.advance(2000)
-    expect(boardOf(w).cards[0]!.progress).toBe('数据已拉完')
+    expect(boardOf(w).cards[0]!.progress).toBe('初稿写完了')
 
     await ui.press({ key: 'status:done' })
     expect(boardOf(w).cards[0]!.status).toBe('done')
@@ -291,7 +291,7 @@ describe('session-todo hooks', () => {
     // the line above the prompt names the topic and its next step
     const band = await $.ui.mount(BAND)
     expect((await band.find({ key: 'open' }))?.text).toBe('▸ 新标题')
-    expect((await band.find({ type: 'Text', text: /下一步/ }))?.text).toBe('  下一步: 先跑回测')
+    expect((await band.find({ type: 'Text', text: /下一步/ }))?.text).toBe('  下一步: 先写提纲')
     await band.unmount()
   })
 

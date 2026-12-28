@@ -93,11 +93,11 @@ describe('session-todo core', () => {
 
   test('a session is called what /rename gave it, else what the interface shows, else the engine\'s own title', () => {
     const ai = '{"type":"ai-title","aiTitle":"读书笔记的目录结构","sessionId":"s"}'
-    const agent = '{"type":"agent-name","agentName":"now—周报","sessionId":"s"}'
-    const custom = '{"type":"custom-title","customTitle":"now—周报","sessionId":"s"}'
+    const agent = '{"type":"agent-name","agentName":"周报","sessionId":"s"}'
+    const custom = '{"type":"custom-title","customTitle":"周报","sessionId":"s"}'
     const row = '{"type":"assistant","message":{"content":[{"type":"text","text":"about \\"custom-title\\" records"}]}}'
     expect(nameIn([ai, row, ai].join('\n'))).toBe('读书笔记的目录结构')
-    expect(nameIn([ai, agent].join('\n'))).toBe('now—周报')
+    expect(nameIn([ai, agent].join('\n'))).toBe('周报')
     // renamed since: the latest custom title wins over an older one and over the title the engine made
     expect(nameIn([custom, ai, '{"type":"custom-title","customTitle":"改过的名字"}', ai, row].join('\n'))).toBe('改过的名字')
     // a piece of a file may begin and end inside a line
