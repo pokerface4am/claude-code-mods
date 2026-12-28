@@ -1,0 +1,303 @@
+import { describe, expect, test } from 'claude-code/testing'
+
+import {
+  addCard,
+  ago,
+  applyDrafts,
+  cardOfSession,
+  cellWidth,
+  configDirOf,
+  draftKey,
+  EMPTY,
+  firstLine,
+  firstPromptIn,
+  fit,
+  fitStart,
+  isBehind,
+  linkSession,
+  moveWithin,
+  nameIn,
+  needsBackup,
+  parseArgs,
+  parseBoard,
+  parseLive,
+  patchCard,
+  projectsOf,
+  relocateSession,
+  removeCard,
+  resumeCommand,
+  samePath,
+  serialize,
+  sessionForNewCard,
+  setSessionNames,
+  unlinkSession,
+  visible,
+  wheelOf,
+} from '../hooks/core'
+import { messages } from '../hooks/messages'
+import type { Board, LinkedSession } from '../types'
+
+const session = (id: string, project = 'D:\\work\\a'): LinkedSession => ({
+  id,
+  project,
+  transcriptPath: `C:\\Users\\u\\.claude\\projects\\D--work-a\\${id}.jsonl`,
+  linkedAt: 1,
+})
+
+/** A board of cards a, b, c, d in that order; b belongs to another project, d is done. */
+function board(): Board {
+  let b = EMPTY
+  for (const [id, project] of [['d', 'D:\\work\\a'], ['c', 'D:\\work\\a'], ['b', 'D:\\work\\other'], ['a', 'D:\\work\\a']] as const) {
+    b = addCard(b, { id, title: id.toUpperCase(), project, now: 10, session: null })
+  }
+  return patchCard(b, 'd', { status: 'done' }, 20)
+}
+
+const ids = (b: Board): string => b.cards.map(c => c.id).join('')
+
+describe('session-todo core', () => {
+  test('a new card goes first; with a session it is already under way', () => {
+    const b = addCard(board(), { id: 'n', title: 'New', project: 'D:\\work\\a', now: 30, session: session('s1') })
+    expect(ids(b)).toBe('nabcd')
+    expect(b.cards[0]!.status).toBe('doing')
+    expect(board().cards[0]!.status).toBe('todo')
+  })
+
+  test('a new card takes the session only when the session has a transcript and no card yet', () => {
+    const here = session('s1')
+    expect(sessionForNewCard(board(), null)).toBeNull()
+    expect(sessionForNewCard(board(), here)).toBe(here)
+    const linked = linkSession(board(), 'a', here, 30)
+    expect(sessionForNewCard(linked, here)).toBeNull()
+  })
+
+  test('a session belongs to one card: linking it to another moves it', () => {
+    const one = linkSession(board(), 'a', session('s1'), 30)
+    const two = linkSession(one, 'c', session('s1'), 40)
+    expect(cardOfSession(two, 's1')?.id).toBe('c')
+    expect(two.cards.find(c => c.id === 'a')!.sessions).toHaveLength(0)
+    expect(linkSession(two, 'c', session('s1'), 50)).toBe(two)
+    expect(cardOfSession(unlinkSession(two, 's1', 60), 's1')).toBeUndefined()
+  })
+
+  test('a linked session that /cd moved to another project is followed there', () => {
+    const b = linkSession(board(), 'a', session('s1'), 30)
+    const there = 'C:\\Users\\u\\.claude\\projects\\D--work-other\\s1.jsonl'
+    const moved = relocateSession(b, 's1', 'D:\\work\\other', there)
+    expect(moved.cards[0]!.sessions[0]).toEqual({ ...session('s1'), project: 'D:\\work\\other', transcriptPath: there })
+    // already there, a session no card holds, or no transcript to point at: nothing to write
+    expect(relocateSession(moved, 's1', 'd:/work/other/', there)).toBe(moved)
+    expect(relocateSession(b, 'unknown', 'D:\\work\\other', there)).toBe(b)
+    expect(relocateSession(b, 's1', 'D:\\work\\other', '')).toBe(b)
+  })
+
+  test('a session is called what /rename gave it, else what the interface shows, else the engine\'s own title', () => {
+    const ai = '{"type":"ai-title","aiTitle":"读书笔记的目录结构","sessionId":"s"}'
+    const agent = '{"type":"agent-name","agentName":"now—周报","sessionId":"s"}'
+    const custom = '{"type":"custom-title","customTitle":"now—周报","sessionId":"s"}'
+    const row = '{"type":"assistant","message":{"content":[{"type":"text","text":"about \\"custom-title\\" records"}]}}'
+    expect(nameIn([ai, row, ai].join('\n'))).toBe('读书笔记的目录结构')
+    expect(nameIn([ai, agent].join('\n'))).toBe('now—周报')
+    // renamed since: the latest custom title wins over an older one and over the title the engine made
+    expect(nameIn([custom, ai, '{"type":"custom-title","customTitle":"改过的名字"}', ai, row].join('\n'))).toBe('改过的名字')
+    // a piece of a file may begin and end inside a line
+    expect(nameIn(`itle","aiTitle":"cut"}\n${ai}\n{"type":"custom-title","customTi`)).toBe('读书笔记的目录结构')
+    expect(nameIn(row)).toBeNull()
+  })
+
+  test('a session nothing named is called by its first prompt, not by a command or a note of the engine\'s', () => {
+    const command = '{"type":"user","message":{"role":"user","content":"<command-name>/todo</command-name>"}}'
+    const typed = '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"\\n这个报错是什么意思？\\n第二行"}]}}'
+    expect(firstPromptIn([command, typed].join('\n'))).toBe('这个报错是什么意思？')
+    expect(firstPromptIn(command)).toBeNull()
+    expect(firstPromptIn('{"type":"user","message":{"content":"hi"}}')).toBe('hi')
+  })
+
+  test('names read for sessions are taken up, and the same board comes back when none is new', () => {
+    const b = linkSession(linkSession(board(), 'a', session('s1'), 30), 'a', session('s2'), 31)
+    const named = setSessionNames(b, new Map([['s1', '第一个'], ['unknown', 'x']]))
+    expect(named.cards[0]!.sessions.map(s => s.name)).toEqual(['第一个', undefined])
+    expect(setSessionNames(named, new Map([['s1', '第一个']]))).toBe(named)
+    expect(parseBoard(serialize(named))).toEqual(named)
+  })
+
+  test('a card is in the projects of its sessions, each once; with none yet, where it was made', () => {
+    expect(projectsOf(board().cards[0]!)).toEqual(['D:\\work\\a'])
+    let b = linkSession(board(), 'a', session('s1', 'D:\\work\\x'), 30)
+    b = linkSession(b, 'a', session('s2', 'D:\\work\\y'), 31)
+    b = linkSession(b, 'a', session('s3', 'd:/work/x/'), 32)
+    // the folder the card was made in is not among them unless a session is there
+    expect(projectsOf(b.cards[0]!)).toEqual(['D:\\work\\x', 'D:\\work\\y'])
+  })
+
+  test('the engine\'s register of open sessions', () => {
+    expect(parseLive('{"pid":1234,"sessionId":"s1","cwd":"D:\\\\work\\\\a","name":"读论文的笔记整理","status":"idle"}')).toEqual({
+      sessionId: 's1',
+      name: '读论文的笔记整理',
+      cwd: 'D:\\work\\a',
+    })
+    expect(parseLive('{"pid":1,"sessionId":"s2"}')).toEqual({ sessionId: 's2', name: null, cwd: '' })
+    expect(parseLive('{"pid":1}')).toBeNull()
+    expect(parseLive('{"pid"')).toBeNull()
+  })
+
+  test('a patch that changes nothing returns the same board, so nothing is written', () => {
+    const b = board()
+    expect(patchCard(b, 'a', { title: 'A' }, 99)).toBe(b)
+    expect(patchCard(b, 'missing', { title: 'x' }, 99)).toBe(b)
+    expect(removeCard(b, 'missing')).toBe(b)
+    const changed = patchCard(b, 'a', { next: 'write the tests' }, 99)
+    expect(changed.cards[0]!.touchedAt).toBe(99)
+  })
+
+  test('typed progress and next are saved; a typed title is not', () => {
+    const drafts = [
+      [draftKey('a', 'progress'), 'half way'],
+      [draftKey('a', 'next'), 'the rest'],
+      [draftKey('a', 'title'), 'not this'],
+      ['new', 'nor this'],
+    ] as const
+    const saved = applyDrafts(board(), drafts, 77).cards[0]!
+    expect([saved.progress, saved.next, saved.title]).toEqual(['half way', 'the rest', 'A'])
+  })
+
+  test('the list shows this project, done cards apart', () => {
+    const all = visible(board(), null)
+    expect(all.active.map(c => c.id).join('')).toBe('abc')
+    expect(all.done.map(c => c.id).join('')).toBe('d')
+    const here = visible(board(), 'd:/work/a/')
+    expect(here.active.map(c => c.id).join('')).toBe('ac')
+    // a card made elsewhere shows here once a session of this project is linked to it
+    const linked = linkSession(board(), 'b', session('s1', 'D:\\work\\a'), 30)
+    expect(visible(linked, 'D:\\work\\a').active.map(c => c.id).join('')).toBe('abc')
+  })
+
+  test('moving within a filtered list leaves the cards it does not show where they are', () => {
+    const b = board()
+    // the list of project a shows a, c; card b, of another project, sits between them in the whole board.
+    // a goes under c, and nothing else moves: b is still over c
+    expect(ids(moveWithin(b, ['a', 'c'], 0, 1))).toBe('bcad')
+    // c goes over a: b, which was under a, still is
+    expect(ids(moveWithin(b, ['a', 'c'], 1, 0))).toBe('cabd')
+    expect(ids(moveWithin(b, ['a', 'b', 'c'], 2, 0))).toBe('cabd')
+    expect(moveWithin(b, ['a', 'c'], 0, 0)).toBe(b)
+    expect(moveWithin(b, ['a', 'c'], 0, 2)).toBe(b)
+    // a list drawn from an older board: the move is dropped
+    expect(moveWithin(b, ['c', 'a'], 0, 1)).toBe(b)
+    expect(moveWithin(b, ['a', 'gone'], 0, 1)).toBe(b)
+  })
+
+  test('only the dragged card moves: the others keep their order, hidden ones too', () => {
+    // a list of five; the view shows v1 v2 v3, with h1 and h2 of other projects between them
+    let b = EMPTY
+    for (const id of ['v3', 'h2', 'v2', 'h1', 'v1']) b = addCard(b, { id, title: id, project: id.startsWith('v') ? 'D:\\work\\a' : 'D:\\work\\z', now: 1, session: null })
+    const order = (x: Board): string => x.cards.map(c => c.id).join(' ')
+    expect(order(b)).toBe('v1 h1 v2 h2 v3')
+    const shown = ['v1', 'v2', 'v3']
+    // v3 to the top: it lands just over v1; v1 h1 v2 h2 are as they were
+    expect(order(moveWithin(b, shown, 2, 0))).toBe('v3 v1 h1 v2 h2')
+    // v1 to the bottom: just under v3
+    expect(order(moveWithin(b, shown, 0, 2))).toBe('h1 v2 h2 v3 v1')
+    // v1 one down: just under v2, the card it was moved past
+    expect(order(moveWithin(b, shown, 0, 1))).toBe('h1 v2 v1 h2 v3')
+    // v3 one up: just over v2
+    expect(order(moveWithin(b, shown, 2, 1))).toBe('v1 h1 v3 v2 h2')
+  })
+
+  test('the stretch of the list around a card: two on each side, and how many lie beyond', () => {
+    let b = EMPTY
+    for (const id of ['g', 'f', 'e', 'd', 'c', 'b', 'a']) b = addCard(b, { id, title: id, project: 'D:\\work\\a', now: 1, session: null })
+    const shown = visible(b, null).active
+    const drawn = (id: string): string => {
+      const w = wheelOf(shown, id, 2)!
+      return `${w.before}< ${w.rows.map(r => (r.isCurrent ? `[${r.at}${r.card.id}]` : `${r.at}${r.card.id}`)).join(' ')} >${w.after}`
+    }
+    // in the middle: two each side, the rest counted
+    expect(drawn('d')).toBe('1< 2b 3c [4d] 5e 6f >1')
+    // at an end there is nothing on that side, and no rows are borrowed for the other
+    expect(drawn('a')).toBe('0< [1a] 2b 3c >4')
+    expect(drawn('g')).toBe('4< 5e 6f [7g] >0')
+    expect(drawn('b')).toBe('0< 1a [2b] 3c 4d >3')
+    expect(wheelOf(shown, 'd', 2)).toMatchObject({ at: 4, of: 7 })
+    // a card the list does not show is in no order: a done one, or one of another project
+    expect(wheelOf(visible(board(), null).active, 'd', 2)).toBeNull()
+    // a list of one is the card alone
+    expect(wheelOf(shown.slice(0, 1), 'a', 2)).toMatchObject({ at: 1, of: 1, before: 0, after: 0 })
+  })
+
+  test('a backup is taken when the copy is missing, shorter or older', () => {
+    expect(needsBackup(null, null)).toBe(false)
+    expect(needsBackup({ size: 10, mtimeMs: 5000 }, null)).toBe(true)
+    expect(needsBackup({ size: 10, mtimeMs: 5000 }, { size: 10, mtimeMs: 5000 })).toBe(false)
+    expect(needsBackup({ size: 12, mtimeMs: 5000 }, { size: 10, mtimeMs: 5000 })).toBe(true)
+    expect(needsBackup({ size: 10, mtimeMs: 9000 }, { size: 10, mtimeMs: 5000 })).toBe(true)
+  })
+
+  test('a snapshot is behind the file when it was read from another state of it, or never read', () => {
+    // read from this very state of the file
+    expect(isBehind('120:5000', '120:5000', '')).toBe(false)
+    // another session wrote since
+    expect(isBehind('120:5000', '140:9000', '')).toBe(true)
+    // this session's own quiet save: the field being typed in is not drawn again for it
+    expect(isBehind('120:5000', '140:9000', '140:9000')).toBe(false)
+    // the engine started the session's state afresh (a swap): nothing was read, whatever the file holds
+    expect(isBehind('', '120:5000', '')).toBe(true)
+    expect(isBehind('', 'none', '')).toBe(true)
+    // and after that, a quiet save from before the swap no longer hides it
+    expect(isBehind('', '140:9000', '120:5000')).toBe(true)
+  })
+
+  test('board.json round-trips, and a file that is not a board throws', () => {
+    const b = linkSession(board(), 'a', session('s1'), 30)
+    expect(parseBoard(serialize(b))).toEqual(b)
+    expect(() => parseBoard('{"cards": 3}')).toThrow()
+    expect(() => parseBoard('{"car')).toThrow()
+    // an entry that is no card, and a session whose id could not name a file, are left out
+    const odd = parseBoard('{"cards":[{"id":"x","title":"X","sessions":[{"id":"../evil"},{"id":"ok"}]},{"title":"no id"}]}')
+    expect(odd.cards).toHaveLength(1)
+    expect(odd.cards[0]!.sessions.map(s => s.id)).toEqual(['ok'])
+    expect(odd.cards[0]!.status).toBe('todo')
+  })
+
+  test('paths', () => {
+    expect(samePath('D:\\Work\\A\\', 'd:/work/a')).toBe(true)
+    expect(samePath('/Work/a', '/work/a')).toBe(false)
+    expect(samePath('', '')).toBe(false)
+    expect(configDirOf('C:\\Users\\u\\.claude\\projects\\D--work-a\\abc.jsonl')).toBe('C:\\Users\\u\\.claude')
+    expect(configDirOf('/home/u/.claude/projects/-work-a/abc.jsonl')).toBe('/home/u/.claude')
+    expect(configDirOf('')).toBeNull()
+    expect(resumeCommand('D:\\work\\a', 'abc')).toBe('cd "D:\\work\\a"; claude --resume abc')
+  })
+
+  test('text widths count a CJK character as two cells', () => {
+    expect(cellWidth('ab')).toBe(2)
+    expect(cellWidth('备忘')).toBe(4)
+    expect(fit('备忘录面板', 7)).toBe('备忘录…')
+    expect(cellWidth(fit('备忘录面板', 7)) <= 7).toBe(true)
+    expect(fit('short', 10)).toBe('short')
+    // a path keeps its end, the part that tells two folders apart
+    expect(fitStart('D:\\work\\projects\\some-long-named-repo', 22)).toBe('…\\some-long-named-repo')
+    expect(fitStart('D:\\a', 22)).toBe('D:\\a')
+    expect(cellWidth(fitStart('目录/很长的中文路径/项目', 12)) <= 12).toBe(true)
+    expect(firstLine('\n  \n  first \nsecond')).toBe('first')
+  })
+
+  test('ages', () => {
+    const zh = messages('zh')
+    const M = 60_000
+    expect(zh.ago(ago(0, 30_000))).toBe('刚刚')
+    expect(zh.ago(ago(0, 5 * M))).toBe('5分钟前')
+    expect(zh.ago(ago(0, 3 * 60 * M))).toBe('3小时前')
+    expect(zh.ago(ago(0, 49 * 60 * M))).toBe('2天前')
+    expect(messages('en').ago(ago(0, 49 * 60 * M))).toBe('2d ago')
+  })
+
+  test('/todo arguments', () => {
+    expect(parseArgs('')).toEqual({ kind: 'open' })
+    expect(parseArgs('  add   重构  parser ')).toEqual({ kind: 'add', title: '重构 parser' })
+    expect(parseArgs('add')).toEqual({ kind: 'help' })
+    expect(parseArgs('doctor')).toEqual({ kind: 'doctor' })
+    expect(parseArgs('close')).toEqual({ kind: 'close' })
+    expect(parseArgs('something else')).toEqual({ kind: 'help' })
+  })
+})

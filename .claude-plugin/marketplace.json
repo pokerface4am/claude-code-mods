@@ -1,6 +1,6 @@
 {
   "name": "claude-code-mods",
-  "description": "Two mods for Claude Code: a per-session usage cap (/budget) and a prompt-cache keep-alive (/keepalive)",
+  "description": "Three mods for Claude Code: a per-session usage cap (/budget), a prompt-cache keep-alive (/keepalive) and a board of topics tied to their sessions (/todo)",
   "owner": {
     "name": "PokerFace4am"
   },
@@ -14,6 +14,11 @@
       "name": "cache-keepalive",
       "source": "./plugins/cache-keepalive",
       "description": "Keep the prompt cache warm while away: /keepalive N pings every ~50 min, at most N times"
+    },
+    {
+      "name": "session-todo",
+      "source": "./plugins/session-todo",
+      "description": "A board of topics beside the chat, each with its sessions, where it stands and what comes next: /todo. Linked sessions are backed up against the 30-day cleanup"
     }
   ]
 }

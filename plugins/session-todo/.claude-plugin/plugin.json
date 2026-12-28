@@ -1,0 +1,20 @@
+{
+  "name": "session-todo",
+  "version": "0.1.0",
+  "description": "A board of topics beside the chat, each with its sessions, where you got to and what comes next: /todo opens it, /todo add <title> adds one. Linked sessions are backed up so the 30-day cleanup cannot take them",
+  "author": { "name": "PokerFace4am", "url": "https://x.com/4amPokerFace" },
+  "homepage": "https://github.com/pokerface4am/claude-code-mods",
+  "repository": "https://github.com/pokerface4am/claude-code-mods",
+  "license": "MIT",
+  "engines": { "claude-code": ">=2.1.358" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "language": {
+      "title": "Language",
+      "type": "string",
+      "options": ["auto", "en", "zh"],
+      "default": "auto",
+      "description": "Language of the board. auto follows LC_ALL / LC_MESSAGES / LANG and falls back to English (the usual result on Windows)"
+    }
+  }
+}
