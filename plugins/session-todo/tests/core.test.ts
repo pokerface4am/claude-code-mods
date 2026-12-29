@@ -17,6 +17,7 @@ import {
   linkSession,
   moveWithin,
   nameIn,
+  isPastKeeping,
   needsBackup,
   parseArgs,
   parseBoard,
@@ -231,6 +232,16 @@ describe('session-todo core', () => {
     expect(needsBackup({ size: 10, mtimeMs: 5000 }, { size: 10, mtimeMs: 5000 })).toBe(false)
     expect(needsBackup({ size: 12, mtimeMs: 5000 }, { size: 10, mtimeMs: 5000 })).toBe(true)
     expect(needsBackup({ size: 10, mtimeMs: 9000 }, { size: 10, mtimeMs: 5000 })).toBe(true)
+  })
+
+  test('a file is past keeping by its date and the setting, 30 days where that is not a number of days', () => {
+    const DAY = 86_400_000
+    expect(isPastKeeping(0, 29 * DAY, undefined)).toBe(false)
+    expect(isPastKeeping(0, 30 * DAY, undefined)).toBe(true)
+    expect(isPastKeeping(0, 31 * DAY, 3650)).toBe(false)
+    expect(isPastKeeping(0, 2 * DAY, 1)).toBe(true)
+    expect(isPastKeeping(0, 2 * DAY, 0)).toBe(false)
+    expect(isPastKeeping(0, 31 * DAY, {})).toBe(true)
   })
 
   test('a snapshot is behind the file when it was read from another state of it, or never read', () => {

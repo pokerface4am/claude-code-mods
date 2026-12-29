@@ -33,6 +33,10 @@ type World = {
   cds: string[]
   loads: string[]
   copies: string[]
+  platform: 'linux' | 'windows'
+  /** Every command the mod ran, and whether running one does what it is for. */
+  runs: string[][]
+  isTouchWorking: boolean
   /** False: no surface places panes, as in a headless run. */
   isPaneDrawn: boolean
   put: (path: string, text: string) => void
@@ -61,6 +65,9 @@ function world(on: On): World {
     cds: [],
     loads: [],
     copies: [],
+    platform: 'linux',
+    runs: [],
+    isTouchWorking: true,
     isPaneDrawn: true,
     put: (path, text) => void w.files.set(norm(path), { text, mtimeMs: w.clock.now(), version: ++version }),
     get: path => w.files.get(norm(path)),
@@ -97,7 +104,7 @@ function world(on: On): World {
     ],
   }))
   on('session.cwd', () => ({ value: w.cwd }))
-  on('session.info', () => ({ value: { transcriptPath: transcriptOf(w.cwd, w.sessionId), platform: 'linux' as const, isHosted: false } }))
+  on('session.info', () => ({ value: { transcriptPath: transcriptOf(w.cwd, w.sessionId), platform: w.platform, isHosted: false } }))
   on('ui.open', ($, e) => {
     w.opened.push(e)
     w.isUp = w.isPaneDrawn
@@ -145,6 +152,13 @@ function world(on: On): World {
     w.files.set(norm(e.to), { ...file, version: ++version })
     return { value: undefined }
   })
+  // the one command the mod runs: a file dated now, named last on Linux, in the environment on Windows
+  on('process.run', ($, e) => {
+    w.runs.push([...e.argv])
+    const file = w.get(e.init?.env?.SESSION_TODO_FILE ?? e.argv.at(-1)!)
+    if (w.isTouchWorking && file !== undefined) file.mtimeMs = w.clock.now()
+    return { value: { exitCode: w.isTouchWorking ? 0 : 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
   on('fs.list', ($, e) => {
     const dir = `${norm(e.path)}/`
     return {
@@ -161,6 +175,14 @@ const start = ($: any, w: World) => $.session.start({ cwd: w.cwd, surface: 'term
 async function todo($: any, args: string): Promise<string> {
   const r = await $.command.run({ command: 'todo', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
   return String(r.text ?? '')
+}
+
+const MONTH_MS = 31 * 86_400_000
+
+/** A month on: the cleanup has taken a session's transcript, and its backup is as old as that was. */
+function cleanUp(w: World, id: string): void {
+  w.get(`${ROOT}/sessions/${id}.jsonl`)!.mtimeMs = w.clock.now() - MONTH_MS
+  w.drop(transcriptOf('/work/a', id))
 }
 
 const boardOf = (w: World): Board => parseBoard(w.get(BOARD)!.text)
@@ -602,6 +624,72 @@ describe('session-todo hooks', () => {
     await ui.unmount()
   })
 
+  for (const platform of ['linux', 'windows'] as const) {
+    test(`a transcript put back is dated now, so the next cleanup leaves it (${platform})`, ZH, async ($, on) => {
+      const w = world(on)
+      w.platform = platform
+      await start($, w)
+      await todo($, 'add 主题')
+      const id = boardOf(w).cards[0]!.id
+      become(w, 's2')
+      cleanUp(w, 's1')
+      const ui = await $.ui.mount(PANE)
+      await ui.press({ key: `card:${id}` })
+      await ui.press({ key: 'unlink:s1' })
+      expect(w.get(transcriptOf('/work/a', 's1'))?.mtimeMs).toBe(w.clock.now())
+      expect(w.get(`${ROOT}/sessions/s1.jsonl`)).toBeUndefined()
+      expect(w.runs).toHaveLength(1)
+      expect(w.runs[0]![0]).toBe(platform === 'windows' ? 'powershell.exe' : 'touch')
+      await ui.unmount()
+    })
+  }
+
+  test('where a transcript cannot be dated anew, letting go keeps the backup', ZH, async ($, on) => {
+    const w = world(on)
+    w.isTouchWorking = false
+    await start($, w)
+    await todo($, 'add 主题')
+    const id = boardOf(w).cards[0]!.id
+    become(w, 's2')
+    cleanUp(w, 's1')
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: `card:${id}` })
+    await ui.press({ key: 'delete' })
+    await ui.press({ key: 'delete-yes' })
+    expect(boardOf(w).cards).toHaveLength(0)
+    expect(w.get(transcriptOf('/work/a', 's1'))?.text).toBe('transcript of s1')
+    expect(w.get(`${ROOT}/sessions/s1.jsonl`)?.text).toBe('transcript of s1')
+    await ui.unmount()
+  })
+
+  test('going back to a session the cleanup took dates its transcript now', ZH, async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await todo($, 'add 主题')
+    const id = boardOf(w).cards[0]!.id
+    become(w, 's2')
+    cleanUp(w, 's1')
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: `card:${id}` })
+    await ui.press({ key: 'go:s1' })
+    expect(w.get(transcriptOf('/work/a', 's1'))?.mtimeMs).toBe(w.clock.now())
+    expect(w.loads).toEqual(['s1'])
+    await ui.unmount()
+  })
+
+  test('letting go of a session whose transcript stands runs no command', ZH, async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await todo($, 'add 主题')
+    const id = boardOf(w).cards[0]!.id
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: `card:${id}` })
+    await ui.press({ key: 'unlink:s1' })
+    expect(w.runs).toEqual([])
+    expect(w.get(`${ROOT}/sessions/s1.jsonl`)).toBeUndefined()
+    await ui.unmount()
+  })
+
   test('a transcript path that is not the engine\'s own is never restored to', ZH, async ($, on) => {
     const w = world(on)
     await start($, w)
@@ -618,6 +706,12 @@ describe('session-todo hooks', () => {
     await ui.press({ key: 'go:s1' })
     expect(w.get('/somewhere/else/s1.jsonl')).toBeUndefined()
     expect(w.loads).toEqual([])
+    // nor is an old file standing there dated anew when the session is let go
+    w.put('/somewhere/else/s1.jsonl', 'not a transcript')
+    w.get('/somewhere/else/s1.jsonl')!.mtimeMs = w.clock.now() - MONTH_MS
+    await ui.press({ key: 'unlink:s1' })
+    expect(w.runs).toEqual([])
+    expect(w.get(`${ROOT}/sessions/s1.jsonl`)?.text).toBe('transcript of s1')
     await ui.unmount()
   })
 

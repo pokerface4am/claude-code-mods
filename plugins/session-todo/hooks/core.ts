@@ -375,6 +375,16 @@ export function needsBackup(original: FileFacts, copy: FileFacts): boolean {
   return copy.size !== original.size || original.mtimeMs - copy.mtimeMs > 1000
 }
 
+const DAY_MS = 86_400_000
+/** What the engine keeps transcripts for where `cleanupPeriodDays` is not set. */
+export const DEFAULT_KEEP_DAYS = 30
+
+/** Whether a file of this date is older than the engine keeps; `days` is the setting as read. */
+export function isPastKeeping(mtimeMs: number, now: number, days: unknown): boolean {
+  const kept = typeof days === 'number' && days > 0 ? days : DEFAULT_KEEP_DAYS
+  return now - mtimeMs >= kept * DAY_MS
+}
+
 /**
  * Whether the snapshot a session draws from is behind the board file: the file stands at something
  * other than what the snapshot was read from (`seen`, empty while nothing was read, as after the

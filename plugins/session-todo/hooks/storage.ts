@@ -7,7 +7,7 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import { baseName, configDirOf, dirOf, EMPTY, firstPromptIn, isSessionId, joinPath, nameIn, needsBackup, parseBoard, parseLive, samePath, serialize } from './core'
+import { baseName, configDirOf, dirOf, EMPTY, firstPromptIn, isPastKeeping, isSessionId, joinPath, nameIn, needsBackup, parseBoard, parseLive, samePath, serialize } from './core'
 import type { FileFacts } from './core'
 import type { BackupStats, Board, LinkedSession, LiveSession } from '../types'
 
@@ -140,20 +140,54 @@ export function isOwnTranscript(root: string, session: LinkedSession): boolean {
   return config !== null && samePath(joinPath(config, FOLDER), root) && baseName(session.transcriptPath) === `${session.id}.jsonl`
 }
 
-/** Puts a transcript the cleanup removed back where the engine looks for it. */
+/** The path goes to PowerShell in the environment, never in the command, so no name is read as code. */
+const WINDOWS_TOUCH = '[IO.File]::SetLastWriteTimeUtc($env:SESSION_TODO_FILE, [DateTime]::UtcNow)'
+const TOUCH_TIMEOUT_MS = 15_000
+
+/**
+ * Dates a transcript now, best effort. The cleanup goes by a file's modification time alone, and
+ * `$.fs.copy` keeps the old one: a transcript put back as it was would be taken again at the next
+ * start of any session. `$.fs` has no call that sets the time, and writes 4 MiB at most, so this
+ * asks the system: the one process this mod starts.
+ */
+async function dateNow($: EngineInterface, path: string): Promise<void> {
+  try {
+    const { platform } = await $.session.info()
+    if (platform === 'windows') {
+      const argv = ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_TOUCH]
+      await $.process.run(argv, { env: { SESSION_TODO_FILE: path }, timeoutMs: TOUCH_TIMEOUT_MS })
+    } else {
+      await $.process.run(['touch', '-c', '-m', path], { timeoutMs: TOUCH_TIMEOUT_MS })
+    }
+  } catch {
+    // whoever needs the new date looks at the file for it
+  }
+}
+
+/** Whether the cleanup would take this file at its next run. */
+async function isDueForCleanup($: EngineInterface, path: string): Promise<boolean> {
+  const facts = await factsOf($, path)
+  if (facts === null) return true
+  const days: unknown = await $.settings.read({ key: 'cleanupPeriodDays' }).catch(() => undefined)
+  return isPastKeeping(facts.mtimeMs, await $.clock.now(), days)
+}
+
+/** Puts a transcript the cleanup removed back where the engine looks for it, dated now. */
 export async function restoreSession($: EngineInterface, root: string, session: LinkedSession): Promise<RestoreOutcome> {
   if ((await factsOf($, session.transcriptPath)) !== null) return 'present'
   if (!isOwnTranscript(root, session)) return 'lost'
   const backup = backupPath(root, session.id)
   if ((await factsOf($, backup)) === null) return 'lost'
   await $.fs.copy(backup, session.transcriptPath)
+  await dateNow($, session.transcriptPath)
   return 'restored'
 }
 
 /**
  * Stops keeping a session: its backup is removed, but never while it is the only copy. A
  * transcript the cleanup already took is put back first, so letting go of a session returns it to
- * the engine's own keeping and deletes nothing by itself.
+ * the engine's own keeping and deletes nothing by itself. Where the transcript is still old enough
+ * for the next cleanup, and cannot be dated anew, the backup stays.
  */
 export async function releaseBackup($: EngineInterface, root: string, session: LinkedSession): Promise<void> {
   if (!isSessionId(session.id)) return
@@ -161,6 +195,10 @@ export async function releaseBackup($: EngineInterface, root: string, session: L
   try {
     if (!(await $.fs.exists(path))) return
     if ((await restoreSession($, root, session)) === 'lost') return
+    if (await isDueForCleanup($, session.transcriptPath)) {
+      if (isOwnTranscript(root, session)) await dateNow($, session.transcriptPath)
+      if (await isDueForCleanup($, session.transcriptPath)) return
+    }
     await $.fs.remove(path)
   } catch {
     // a backup left behind costs disk and nothing else

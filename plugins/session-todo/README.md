@@ -77,8 +77,8 @@ A session made by `/clear` or a fork has a new id and is not linked by itself: p
 Claude Code deletes a session's transcript once it is older than `cleanupPeriodDays` (30 days unless you changed it). A mod cannot stop that: there is no event before the cleanup. So the mod keeps its own copy of every linked session's transcript and leaves the cleanup alone.
 
 - **When a copy is taken**: when a session is linked, when a linked session ends, and at the start of any session, for every linked session whose transcript is longer or newer than its copy. The last one covers a window that crashed.
-- **When it is put back**: `Go` on a session whose transcript is gone puts the copy back where Claude Code keeps it, then swaps it in.
-- **When it is let go**: unlinking a session or deleting its card removes the copy. If the cleanup already took the original, the copy is put back first, so letting go of a session never deletes its last copy.
+- **When it is put back**: `Go` on a session whose transcript is gone puts the copy back where Claude Code keeps it, dates the file now, then swaps it in. The cleanup goes by the modification time alone: with its old date the file would be deleted again at the next cleanup.
+- **When it is let go**: unlinking a session or deleting its card removes the copy. If the cleanup already took the original, the copy is put back first, dated now in the same way, so it is kept for another full period. If the date cannot be set, the copy stays.
 
 Only the main transcript is copied. A session restored from that file alone resumes with its whole conversation; this was checked with the original, its file history and its session folder all deleted.
 
@@ -86,14 +86,15 @@ Only the main transcript is copied. A session restored from that file alone resu
 
 A mod is code that runs with your permissions, so here is everything this one touches. `claude plugin validate` prints the same list from the source.
 
-- **No network request, no model request, no process started.**
+- **No network request, no model request.**
+- **One kind of process**: it sets the modification time of a transcript it put back to now, with `powershell.exe` on Windows and `touch` elsewhere. It runs only when a transcript the cleanup took is restored, or a session already due for cleanup is let go, because a mod's file calls cannot set that time.
 - **Its own folder**, `session-todo/` in the Claude Code configuration folder (`~/.claude` unless you moved it): `board.json`, the board; `board.prev.json`, the last board that read well; `sessions/<id>.jsonl`, the copies of linked sessions' transcripts. `board.json` is plain JSON you can read and back up. If it cannot be parsed, the board says so and the mod never writes over it.
 - **Transcripts of linked sessions**, under `projects/` in the same folder. It reads their ends to find a session's name and copies them whole into its folder. It writes one only to put back a transcript the cleanup removed, and only at the path Claude Code itself uses for that session.
 - **Claude Code's list of running sessions**, the small files under `sessions/` in the same folder. Read only, to mark a session that another window has open.
 - **One file it deletes that it made**: the empty conversation's transcript from going to another folder.
 - **The conversation in your window**, when you press `Go`: it is swapped (`$.session.load`), and for another folder the built-in `/cd` is run.
 - **Your prompt**, when you press `Put "next" in the prompt`. **Your clipboard**, when a resume command is copied.
-- **One setting, read only**: `cleanupPeriodDays`, shown by `/todo doctor`.
+- **One setting, read only**: `cleanupPeriodDays`, shown by `/todo doctor` and used to tell whether a transcript is due for cleanup.
 - **Environment variables, read only**: `CLAUDE_CONFIG_DIR`, `USERPROFILE`, `HOME`, to find the folder; `LANG`, `LC_ALL`, `LC_MESSAGES`, for the language.
 
 Uninstalling the mod leaves `session-todo/` as it is. The copies in `sessions/` are ordinary transcripts: one put back under `projects/<project>/` resumes as before.
