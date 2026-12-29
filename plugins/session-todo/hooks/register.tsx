@@ -11,16 +11,23 @@ import {
   cleanTitle,
   dirOf,
   draftKey,
+  elementKey,
   EMPTY,
+  fieldRows,
   findCard,
+  insertedAt,
   firstLine,
   fit,
   fitStart,
   formatBytes,
   isBehind,
+  isFolderOf,
   linkSession,
   moveWithin,
   newCardId,
+  NOTE_FIELDS,
+  noteFieldOf,
+  noteOfElement,
   parseArgs,
   patchCard,
   projectsOf,
@@ -30,12 +37,15 @@ import {
   samePath,
   sessionForNewCard,
   setSessionNames,
+  setSessionProjects,
   stamp,
   unlinkSession,
   visible,
   wheelOf,
+  withNewLine,
+  wrappedRows,
 } from './core'
-import type { WheelRow } from './core'
+import type { NoteField, WheelRow } from './core'
 import { fixedLang, langOfLocale, messages } from './messages'
 import type { Lang, Messages } from './messages'
 import {
@@ -44,6 +54,7 @@ import {
   backupStats,
   boardPath,
   factsOf,
+  findProjectDir,
   findRoot,
   keepPrevious,
   liveSessions,
@@ -71,6 +82,24 @@ const SWAP_TRIES = 20
 /** How many cards the order shows on each side of the open one. */
 const WHEEL_REACH = 2
 const SWAP_WAIT_MS = 200
+/** A note field is this tall at least, so an empty one is still a place to click, and this tall at most. */
+const NOTE_MIN_ROWS = 2
+const NOTE_MAX_ROWS = 24
+/**
+ * How a note field is drawn on the terminal while it has the keys: as a field of one line, told
+ * here from a number of rows.
+ *
+ * While a field of several rows has the keys, the terminal draws what the keys do beside its
+ * first row (`  ⏎ save · \⏎ new line`) and wraps the text in the cells left of that: about half
+ * of a pane's width, the other half empty under the hint. No prop takes the hint away, nothing
+ * painted over it stays over it (it follows the first row's text), and a field cannot be made
+ * wider than its site to push it out of sight. A field of one line draws a single mark for Enter
+ * instead, wraps its text over as many rows as it needs, across the whole width, and takes a new
+ * line from alt+Enter. What it lacks is done here: a backslash before Enter is taken as a new
+ * line (withNewLine). At rest it would show one row, cut short, so a field the keys have left is
+ * drawn as one of several rows again, which shows its whole text.
+ */
+const ONE_LINE = 0
 
 const NO_BOARD: BoardSnapshot = { board: EMPTY, error: null, seen: '' }
 const LIST: View = { kind: 'list' }
@@ -80,7 +109,7 @@ const NO_LIVE: LiveSession[] = []
 
 const snapshot = atom({ plugin: 'session-todo', key: 'snapshot' } as const, NO_BOARD, { shape: 'snapshot-2' })
 const view = atom({ plugin: 'session-todo', key: 'view' } as const, LIST, { shape: 'view-2' })
-const isAllProjects = atom({ plugin: 'session-todo', key: 'isAllProjects' } as const, false)
+const isAllProjects = atom({ plugin: 'session-todo', key: 'isAllProjects' } as const, true)
 const isDoneShown = atom({ plugin: 'session-todo', key: 'isDoneShown' } as const, false)
 const tick = atom({ plugin: 'session-todo', key: 'tick' } as const, 0)
 const backups = atom({ plugin: 'session-todo', key: 'backups' } as const, NO_STATS)
@@ -92,8 +121,14 @@ type Runtime = {
   t: Messages
   /** The folder the board is kept in, once found. */
   root: string | null
-  /** The folder this session runs in. */
-  cwd: string
+  /**
+   * The folder this window belongs to: the one its session's transcript is kept under, which is
+   * where the engine looks for the sessions it can swap in. Not where the session stands, which
+   * a `cd` in its shell changes.
+   */
+  project: string
+  /** What `project` was last worked out from: the transcript, and where the session stood. */
+  projectFrom: string
   /** Text typed in a field and not saved yet, by field. A drawing hands it back as the field's value. */
   drafts: Map<string, string>
   flush: Timer | null
@@ -104,6 +139,28 @@ type Runtime = {
    * for another session's write.
    */
   quietSeen: string
+  /**
+   * The note field that has the keys, by its draft's key, as far as this mod was told (the ring
+   * moved onto it, or it was typed in). It is drawn taller: its text wraps narrower while typed.
+   */
+  focused: string | null
+  /** How each note field was last drawn, by its draft's key: its rows, or ONE_LINE. */
+  drawn: Map<string, number>
+  /** The cells across a note field, and whether a terminal drew it, as the card was last drawn. */
+  noteWidth: number
+  isTerminal: boolean
+  /** The one character the last edit of a note field put in, and where: a backslash, then Enter, asks for a new line there. */
+  lastInsert: { key: string; at: number; char: string } | null
+  /**
+   * How many times each field of a card was drawn anew, by its draft's key: after each Enter in
+   * it, and each time its text is set from outside it. A field is drawn under a key that tells
+   * its turn, so each time it is a new element (drawAnew).
+   */
+  turns: Map<string, number>
+  /** Whether each note field held any text as last drawn, by its draft's key: one that does has a button that empties it. */
+  filled: Map<string, boolean>
+  /** The text the last note field emptied at a press held, while it can be put back: until something else is typed there, or the card is left. */
+  cleared: { key: string; text: string } | null
 }
 
 type Table = Elements['terminal']
@@ -170,18 +227,42 @@ async function refreshStats($: EngineInterface, rt: Runtime): Promise<void> {
 async function saveDrafts($: EngineInterface, rt: Runtime, isQuiet: boolean): Promise<void> {
   rt.flush?.cancel()
   rt.flush = null
-  const pending = [...rt.drafts].filter(([key]) => key.endsWith(':progress') || key.endsWith(':next'))
+  const pending = [...rt.drafts].filter(([key]) => noteFieldOf(key) !== null)
   if (pending.length === 0) return
   const now = await $.clock.now()
   await change($, rt, board => applyDrafts(board, pending, now), isQuiet)
   if (!isQuiet) for (const [key] of pending) rt.drafts.delete(key)
 }
 
-function typed($: EngineInterface, rt: Runtime, key: string, value: string): void {
+/**
+ * How a note field is drawn: on the terminal, while it has the keys, as a field of one line
+ * (ONE_LINE); else with the rows its text wraps onto across the field, and one more to go on
+ * typing in while it has the keys.
+ */
+function noteLook(isTyped: boolean, isTerminal: boolean, value: string, width: number): number {
+  if (isTyped && isTerminal) return ONE_LINE
+  return fieldRows(value, width, isTyped ? 1 : 0, NOTE_MIN_ROWS, NOTE_MAX_ROWS)
+}
+
+/** Takes up what was typed in a field. `before` is the field's text as drawn, for the first edit of it. */
+function typed($: EngineInterface, rt: Runtime, key: string, value: string, before?: string): void {
+  const was = rt.drafts.get(key) ?? before
   rt.drafts.set(key, value)
-  if (key === NEW || key.endsWith(':title')) return
+  if (noteFieldOf(key) === null) return
+  const put = was === undefined ? null : insertedAt(was, value)
+  rt.lastInsert = put === null ? null : { key, at: put.at, char: put.char }
   rt.flush?.cancel()
   rt.flush = $.clock.after(FLUSH_MS, () => void saveDrafts($, rt, true).catch(() => undefined))
+  // A field typed in has the keys. Once it should be drawn another way than it was (as a field
+  // to type in, or taller), the card is drawn again. The engine keeps the caret where it is.
+  rt.focused = key
+  const drawn = rt.drawn.get(key)
+  const isLookStale = drawn !== undefined && noteLook(true, rt.isTerminal, value, rt.noteWidth) !== drawn
+  // The button beside the field's name empties a field that holds text, and puts back what it
+  // emptied while the field is still empty: typing changes which of the two it is.
+  const isButtonStale = rt.filled.get(key) !== undefined && rt.filled.get(key) !== (value !== '')
+  if (rt.cleared !== null && rt.cleared.key === key && value !== '') rt.cleared = null
+  if (isLookStale || isButtonStale) void bump($).catch(() => undefined)
 }
 
 /** Runs a press or a submit, and says in the pane what went wrong when it throws. */
@@ -206,6 +287,39 @@ async function hasConversation($: EngineInterface): Promise<boolean> {
   } catch {
     return true
   }
+}
+
+/**
+ * The folder this window belongs to, found from where its session's transcript lies. Worked out
+ * again only when the session stands elsewhere or has another transcript. Where it cannot be
+ * told (a transcript kept under a name this mod does not expect), where the session stands.
+ */
+async function projectHere($: EngineInterface, rt: Runtime): Promise<string> {
+  const cwd = await $.session.cwd()
+  const { transcriptPath } = await $.session.info()
+  const from = `${transcriptPath}\n${cwd}`
+  if (from !== rt.projectFrom) {
+    rt.project = (await findProjectDir($, transcriptPath, [cwd]).catch(() => null)) ?? cwd
+    rt.projectFrom = from
+  }
+  return rt.project
+}
+
+/**
+ * Sets right the folder a card recorded for each of these sessions, where it is not the folder
+ * the session belongs to. A card that linked a session used to record where the session stood,
+ * which a `cd` in its shell may have made a part of its project: a window sent there finds no
+ * such session. Only a record that does not fit where its transcript lies is looked into.
+ */
+async function mendProjects($: EngineInterface, rt: Runtime, sessions: readonly LinkedSession[]): Promise<void> {
+  const root = await rootOf($, rt)
+  const found = new Map<string, string>()
+  for (const session of sessions) {
+    if (session.transcriptPath === '' || isFolderOf(baseName(dirOf(session.transcriptPath)), session.project)) continue
+    const project = await findProjectDir($, session.transcriptPath, [session.project], backupPath(root, session.id)).catch(() => null)
+    if (project !== null) found.set(session.id, project)
+  }
+  if (found.size > 0) await change($, rt, board => setSessionProjects(board, found))
 }
 
 /** Reads which sessions are open on this machine now into the state the card view draws from. */
@@ -242,13 +356,14 @@ async function refreshCardInfo($: EngineInterface, rt: Runtime, cardId: string):
     if (name !== null) names.set(session.id, name)
   }
   if (setSessionNames(held.board, names) !== held.board) await change($, rt, board => setSessionNames(board, names))
+  await mendProjects($, rt, card.sessions)
 }
 
 /** This session as a card would link it, or null while it holds no conversation to come back to. */
 async function hereSession($: EngineInterface, rt: Runtime): Promise<LinkedSession | null> {
   const { transcriptPath } = await $.session.info()
   if (transcriptPath === '' || !(await hasConversation($))) return null
-  const session: LinkedSession = { id: await $.session.id(), project: await $.session.cwd(), transcriptPath, linkedAt: await $.clock.now() }
+  const session: LinkedSession = { id: await $.session.id(), project: await projectHere($, rt), transcriptPath, linkedAt: await $.clock.now() }
   try {
     const name = await nameOf($, rt, session)
     return name === null ? session : { ...session, name }
@@ -279,7 +394,7 @@ async function addTopic($: EngineInterface, rt: Runtime, rawTitle: string): Prom
   let linked: LinkedSession | null = null
   await change($, rt, board => {
     linked = sessionForNewCard(board, here)
-    return addCard(board, { id, title, project: rt.cwd, now, session: linked })
+    return addCard(board, { id, title, project: rt.project, now, session: linked })
   })
   if (linked === null) return rt.t.added(title)
   await backupNow($, rt, linked)
@@ -312,11 +427,15 @@ async function typedInField($: EngineInterface, rt: Runtime, value: string): Pro
 }
 
 async function showList($: EngineInterface, rt: Runtime): Promise<void> {
+  rt.focused = null
+  rt.cleared = null
   await saveDrafts($, rt, false)
   await update($, view, () => LIST)
 }
 
 async function showCard($: EngineInterface, rt: Runtime, id: string): Promise<void> {
+  rt.focused = null
+  rt.cleared = null
   await say($, null)
   await update($, view, (): View => ({ kind: 'card', id, isConfirmingDelete: false }))
   await refreshCardInfo($, rt, id).catch(() => undefined)
@@ -332,6 +451,7 @@ async function isPaneUp($: EngineInterface): Promise<boolean> {
 }
 
 async function closePane($: EngineInterface, rt: Runtime): Promise<void> {
+  rt.focused = null
   await saveDrafts($, rt, false).catch(() => undefined)
   await $.ui.close({ id: PANE })
   await bump($)
@@ -355,17 +475,73 @@ async function setStatus($: EngineInterface, rt: Runtime, id: string, status: Ca
   await change($, rt, board => patchCard(board, id, { status }, now))
 }
 
+/**
+ * Draws a card's field as a new element, and puts the keys in it: once Enter was pressed in it,
+ * and when its text was set from outside it (emptied at a press, or put back).
+ *
+ * The engine empties a field as it submits it, and does not fill it again from a hook that draws
+ * the text it drew before: a field keeps what the person did to it "until the hook draws
+ * another". So Enter in a field whose text had not changed since it was drawn left the field
+ * blank, the text saved and out of sight. A new key makes it an element the engine has not seen,
+ * which takes its `value` as given; the ring, left on nothing by that, is sent to it.
+ */
+async function drawAnew($: EngineInterface, rt: Runtime, cardId: string, field: 'title' | NoteField): Promise<void> {
+  const key = draftKey(cardId, field)
+  const turn = (rt.turns.get(key) ?? 0) + 1
+  rt.turns.set(key, turn)
+  await bump($)
+  try {
+    const moved = await $.ui.focus({ requestId: PANE, key: elementKey(cardId, field, turn) })
+    if (moved.deny !== undefined || field === 'title') return
+    // a note field with the keys is drawn as one to type in, whatever the move was reported as
+    rt.focused = key
+    await bump($)
+  } catch {
+    // the pane gave the keys up meanwhile: the field is drawn at rest, its text in it
+  }
+}
+
+/**
+ * Empties a note field at one press. What it held is kept for as long as the field stays empty
+ * and the card stays open: the same button, in the same place, puts it back, so a press that
+ * was not meant costs one more press and nothing else.
+ */
+async function clearNote($: EngineInterface, rt: Runtime, cardId: string, name: NoteField): Promise<void> {
+  const key = draftKey(cardId, name)
+  const text = rt.drafts.get(key) ?? findCard((await read($, snapshot)).board, cardId)?.[name] ?? ''
+  if (text === '') return
+  rt.cleared = { key, text }
+  rt.lastInsert = null
+  rt.drafts.set(key, '')
+  await saveDrafts($, rt, false)
+  await say($, rt.t.cleared)
+  await drawAnew($, rt, cardId, name)
+}
+
+/** Puts back what the last press of a field's Clear emptied it of. */
+async function restoreNote($: EngineInterface, rt: Runtime, cardId: string, name: NoteField): Promise<void> {
+  const key = draftKey(cardId, name)
+  const back = rt.cleared
+  if (back === null || back.key !== key) return
+  rt.cleared = null
+  rt.drafts.set(key, back.text)
+  await saveDrafts($, rt, false)
+  await say($, rt.t.restoredText)
+  await drawAnew($, rt, cardId, name)
+}
+
 async function rename($: EngineInterface, rt: Runtime, id: string, raw: string): Promise<void> {
   const title = cleanTitle(raw)
   rt.drafts.delete(draftKey(id, 'title'))
   if (title === '') {
     await say($, rt.t.emptyTitle)
-    await bump($)
+    await drawAnew($, rt, id, 'title')
     return
   }
   const now = await $.clock.now()
   await change($, rt, board => patchCard(board, id, { title }, now))
   await say($, rt.t.saved)
+  await drawAnew($, rt, id, 'title')
 }
 
 async function linkHere($: EngineInterface, rt: Runtime, cardId: string): Promise<void> {
@@ -391,7 +567,7 @@ async function deleteCard($: EngineInterface, rt: Runtime, card: Card): Promise<
   await change($, rt, board => removeCard(board, card.id))
   const root = await rootOf($, rt)
   for (const session of card.sessions) await releaseBackup($, root, session)
-  for (const field of ['title', 'progress', 'next'] as const) rt.drafts.delete(draftKey(card.id, field))
+  for (const field of ['title', ...NOTE_FIELDS] as const) rt.drafts.delete(draftKey(card.id, field))
   await update($, view, () => LIST)
   await refreshStats($, rt)
 }
@@ -400,7 +576,7 @@ async function deleteCard($: EngineInterface, rt: Runtime, card: Card): Promise<
 async function shownIds($: EngineInterface, rt: Runtime): Promise<string[]> {
   const held = await read($, snapshot)
   const isAll = await read($, isAllProjects)
-  return visible(held.board, isAll ? null : rt.cwd).active.map(c => c.id)
+  return visible(held.board, isAll ? null : rt.project).active.map(c => c.id)
 }
 
 async function moveShown($: EngineInterface, rt: Runtime, from: number, to: number): Promise<void> {
@@ -527,12 +703,12 @@ async function goElsewhere(
 async function goSession(
   $: EngineInterface,
   rt: Runtime,
-  session: LinkedSession,
+  linked: LinkedSession,
   surface: RenderSurface,
 ): Promise<void> {
   const t = rt.t
   const here = await $.session.id()
-  if (session.id === here) {
+  if (linked.id === here) {
     await say($, t.alreadyHere)
     return
   }
@@ -540,12 +716,17 @@ async function goSession(
   // neither seeing the other's work. The engine says so once it has happened; this says so before.
   const open = await refreshLive($, rt).catch(() => NO_LIVE)
   const shown = await read($, view)
-  const isConfirmed = shown.kind === 'card' && shown.goConfirm === session.id
-  if (open.some(one => one.sessionId === session.id) && !isConfirmed) {
-    await update($, view, (held): View => (held.kind === 'card' ? { ...held, goConfirm: session.id } : held))
-    await say($, t.goConfirm(session.name ?? t.unnamed(session.id.slice(0, 8))))
+  const isConfirmed = shown.kind === 'card' && shown.goConfirm === linked.id
+  if (open.some(one => one.sessionId === linked.id) && !isConfirmed) {
+    await update($, view, (held): View => (held.kind === 'card' ? { ...held, goConfirm: linked.id } : held))
+    await say($, t.goConfirm(linked.name ?? t.unnamed(linked.id.slice(0, 8))))
     return
   }
+  // The folder the window is sent to must be the one the session belongs to: what the card holds
+  // for it is set right first, and the session is taken as the board has it now, not as it was
+  // when the button was drawn.
+  await mendProjects($, rt, [linked]).catch(() => undefined)
+  const session = cardOfSession((await read($, snapshot)).board, linked.id)?.sessions.find(s => s.id === linked.id) ?? linked
   const state = await restoreSession($, await rootOf($, rt), session)
   if (state === 'lost') {
     await say($, t.lost)
@@ -617,6 +798,7 @@ async function doctor($: EngineInterface, rt: Runtime, presentation: CommandPres
   const hasTranscript = (await factsOf($, info.transcriptPath)) !== null
   lines.push(`${d.transcript}: ${info.transcriptPath === '' ? '-' : info.transcriptPath} · ${hasTranscript ? d.exists : d.missing}`)
   lines.push(`${d.cwd}: ${await $.session.cwd()}`)
+  lines.push(`${d.project}: ${await projectHere($, rt)}`)
   lines.push(`${d.platform}: ${info.platform ?? 'unknown'}`)
   lines.push(`${d.layout}: ${presentation.isFullscreen ? d.fullscreen(presentation.columns) : d.mainScreen(presentation.columns)}`)
   const days: unknown = await $.settings.read({ key: 'cleanupPeriodDays' })
@@ -637,19 +819,20 @@ async function afterSwap($: EngineInterface, rt: Runtime): Promise<void> {
 }
 
 /**
- * Keeps up with where this window and its session are: the folder the window is in (a `/cd` or a
- * swap may have changed it), and, for a session a card holds, the transcript's place after a
- * `/cd` moved it, so its backup and its way back go on working.
+ * Keeps up with where this window and its session are: the folder the window belongs to (a `/cd`
+ * or a swap may have changed it; a `cd` in the session's shell does not), and, for a session a
+ * card holds, the transcript's place after a `/cd` moved it, so its backup and its way back go
+ * on working.
  */
 async function followHere($: EngineInterface, rt: Runtime): Promise<void> {
-  const cwd = await $.session.cwd()
-  const isMoved = !samePath(cwd, rt.cwd)
-  rt.cwd = cwd
+  const was = rt.project
+  const project = await projectHere($, rt)
+  const isMoved = !samePath(project, was)
   const held = await read($, snapshot)
   const id = await $.session.id()
   const { transcriptPath } = await $.session.info()
-  if (relocateSession(held.board, id, cwd, transcriptPath) !== held.board) {
-    await change($, rt, board => relocateSession(board, id, cwd, transcriptPath))
+  if (relocateSession(held.board, id, project, transcriptPath) !== held.board) {
+    await change($, rt, board => relocateSession(board, id, project, transcriptPath))
   } else if (isMoved) {
     await bump($)
   }
@@ -683,6 +866,7 @@ async function sweep($: EngineInterface, rt: Runtime): Promise<void> {
     const root = await rootOf($, rt)
     const sessions = held.board.cards.flatMap(card => card.sessions)
     if (held.board.cards.length > 0) await keepPrevious($, root)
+    await mendProjects($, rt, sessions).catch(() => undefined)
     for (const session of sessions) await backupSession($, root, session)
     await refreshStats($, rt)
   } catch {
@@ -698,6 +882,10 @@ type Drawn = {
   isRead: boolean
   now: number
   columns: number
+  /** Whether the pane has the keyboard. Esc hands the keys back to the prompt and leaves the ring where it was. */
+  hasKeys: boolean
+  /** Whether a terminal draws this: its fields draw a hint of their own beside them. */
+  isTerminal: boolean
   /** The card this session is linked to, if any. */
   hereCardId: string | null
   hereSessionId: string
@@ -715,7 +903,7 @@ function drawList(
 ) {
   const { Box, Button, Client, Input, Text } = ui
   const t = rt.t
-  const { active, done } = visible(d.board, d.isAll ? null : rt.cwd)
+  const { active, done } = visible(d.board, d.isAll ? null : rt.project)
   // The grip and its gap at the left, the scrollbar's room at the right.
   const room = Math.max(12, d.columns - 3 - 3)
 
@@ -724,7 +912,7 @@ function drawList(
   // window is in goes unsaid while the list shows that project alone.
   const under = (card: Card): string => {
     const projects = projectsOf(card)
-    const isOnlyHere = !d.isAll && projects.length === 1 && samePath(projects[0]!, rt.cwd)
+    const isOnlyHere = !d.isAll && projects.length === 1 && samePath(projects[0]!, rt.project)
     const where =
       projects.length === 0 || isOnlyHere
         ? ''
@@ -799,8 +987,8 @@ function drawList(
         }
       />
       <Box flexDirection="row" gap={2} flexWrap="wrap">
-        {scope(false, t.scopeHere(fit(baseName(rt.cwd), 16)))}
         {scope(true, t.scopeAll)}
+        {scope(false, t.scopeHere(fit(baseName(rt.project), 16)))}
       </Box>
       {d.error !== null && <Text color="error">{t.boardBroken(d.error)}</Text>}
       {d.line !== null && <Text color="warning">{d.line}</Text>}
@@ -863,25 +1051,76 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
       </Button>
     )
 
-  const field = (name: 'progress' | 'next', label: string) => {
+  // The scrolling Box under the title keeps three cells at its right for the scrollbar.
+  const noteWidth = Math.max(12, d.columns - 3)
+  rt.noteWidth = noteWidth
+  rt.isTerminal = d.isTerminal
+  // A note field at rest is as tall as its text: a field shows only its first rows once the keys
+  // have left it, so in one of a set height the end of a longer text could not be seen. The one
+  // with the keys is, on the terminal, a field of one line (see ONE_LINE), which grows by itself.
+  const field = (name: NoteField, label: string, placeholder?: string) => {
     const key = draftKey(card.id, name)
+    const value = rt.drafts.get(key) ?? card[name]
+    const isTyped = d.hasKeys && rt.focused === key
+    const look = noteLook(isTyped, d.isTerminal, value, noteWidth)
+    rt.drawn.set(key, look)
+    const isFilled = value !== ''
+    rt.filled.set(key, isFilled)
+    const canPutBack = !isFilled && rt.cleared !== null && rt.cleared.key === key
     return (
       <Box flexDirection="column">
-        <Text dimColor>{label}</Text>
-        <Input
-          key={`${name}:${card.id}`}
-          rows={4}
-          value={rt.drafts.get(key) ?? card[name]}
-          submitLabel={t.save}
-          onInput={value => typed($, rt, key, value)}
-          onSubmit={value =>
-            guarded($, rt, async () => {
-              rt.drafts.set(key, value)
-              await saveDrafts($, rt, false)
-              await say($, t.saved)
-            })
-          }
-        />
+        {/* One button, in one place, for both: a press that emptied the field by mistake is
+            undone by a second press with the pointer left where it is.
+
+            It is always drawn, dimmed and idle beside an empty field. A button that came with
+            the first character typed would be a new stop in the pane's ring, drawn while the
+            field has the keys: the ring lets go of the field for it, and what is typed next
+            lands in the prompt (Claude Code 2.1.358). */}
+        <Box flexDirection="row" gap={1}>
+          <Text dimColor>{label}</Text>
+          {canPutBack ? (
+            <Button key={`clear:${name}:${card.id}`} onPress={() => guarded($, rt, () => restoreNote($, rt, card.id, name))}>
+              {t.unclear}
+            </Button>
+          ) : (
+            <Button key={`clear:${name}:${card.id}`} dimColor={!isFilled} onPress={() => guarded($, rt, () => clearNote($, rt, card.id, name))}>
+              {t.clear}
+            </Button>
+          )}
+        </Box>
+        {/* The Box of a set width is not for looks. Inside a Box that scrolls, a field of several
+            rows that has the keys and no such Box around it draws one row of its text, cut short,
+            and nothing of the rest: what is typed past the first row cannot be seen until the
+            keys leave the field (Claude Code 2.1.358). */}
+        <Box flexDirection="column" width={noteWidth}>
+          <Input
+            key={elementKey(card.id, name, rt.turns.get(key) ?? 0)}
+            {...(look === ONE_LINE ? {} : { rows: look })}
+            {...(placeholder === undefined ? {} : { placeholder })}
+            value={value}
+            submitLabel={d.isTerminal ? '' : t.save}
+            onInput={typedValue => typed($, rt, key, typedValue, value)}
+            onSubmit={typedValue =>
+              guarded($, rt, async () => {
+                // On the terminal the field typed in takes Enter as submit whatever stands
+                // before it: a backslash just typed there asks for a new line, not for a save.
+                const last = rt.lastInsert !== null && rt.lastInsert.key === key ? rt.lastInsert : null
+                const broken = d.isTerminal ? withNewLine(typedValue, last) : null
+                if (broken !== null) {
+                  typed($, rt, key, broken)
+                  await drawAnew($, rt, card.id, name)
+                  return
+                }
+                rt.lastInsert = null
+                rt.drafts.set(key, typedValue)
+                await saveDrafts($, rt, false)
+                await say($, t.saved)
+                await drawAnew($, rt, card.id, name)
+              })
+            }
+          />
+        </Box>
+        {look !== ONE_LINE && wrappedRows(value, noteWidth) > NOTE_MAX_ROWS && <Text dimColor>{t.noteCut}</Text>}
       </Box>
     )
   }
@@ -891,7 +1130,7 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
   // Up and Down move the card in the list this view was opened from, which is not on screen here.
   // So the stretch of that list around the card is drawn under them, the card marked in it: a
   // press turns the list past the card, and the person sees where it went.
-  const wheel = wheelOf(visible(d.board, d.isAll ? null : rt.cwd).active, card.id, WHEEL_REACH)
+  const wheel = wheelOf(visible(d.board, d.isAll ? null : rt.project).active, card.id, WHEEL_REACH)
   // what is under the title scrolls, and its Box keeps three cells at the right for the scrollbar
   const wide = Math.max(12, d.columns - 2 - 3)
   const digits = wheel === null ? 1 : String(wheel.of).length
@@ -948,7 +1187,7 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
       {d.error !== null && <Text color="error">{t.boardBroken(d.error)}</Text>}
       {d.line !== null && <Text color="warning">{d.line}</Text>}
       <Input
-        key={`title:${card.id}`}
+        key={elementKey(card.id, 'title', rt.turns.get(titleKey) ?? 0)}
         label={t.fieldTitle}
         value={rt.drafts.get(titleKey) ?? card.title}
         submitLabel={t.save}
@@ -958,6 +1197,7 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
       {/* A card with several sessions is taller than a pane: the buttons and the title stay put
           and the rest scrolls, as the list does. */}
       <Box flexDirection="column" overflowY="scroll" paddingRight={3}>
+      {field('purpose', t.purposeLabel, t.purposeHint)}
       {field('progress', t.progressLabel)}
       {field('next', t.nextLabel)}
       <Text dimColor>{t.sessionsLabel}</Text>
@@ -994,7 +1234,7 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
         <Box flexDirection="column">
           {wheel !== null && (
             <Box flexDirection="column" marginTop={1}>
-              <Text>{fit(t.order(d.isAll ? t.scopeAll : t.scopeHere(baseName(rt.cwd)), wheel.of), wide)}</Text>
+              <Text>{fit(t.order(d.isAll ? t.scopeAll : t.scopeHere(baseName(rt.project)), wheel.of), wide)}</Text>
               {/* Both stay where they are, over the rows, which come and go: at an end of the list
                   the one with nowhere to go is dimmed and does nothing, and the other has not moved
                   under the pointer of a person pressing again and again. */}
@@ -1039,16 +1279,27 @@ export const register: Register = (on, rawOptions) => {
   const rt: Runtime = {
     t: messages('en'),
     root: null,
-    cwd: '',
+    project: '',
+    projectFrom: '',
     drafts: new Map(),
     flush: null,
     poll: null,
     quietSeen: '',
+    focused: null,
+    drawn: new Map(),
+    noteWidth: 40,
+    isTerminal: true,
+    lastInsert: null,
+    turns: new Map(),
+    filled: new Map(),
+    cleared: null,
   }
 
   on('session.start', async ($, e, next) => {
     rt.t = messages(await pickLang($, rawOptions?.language))
-    rt.cwd = e.cwd
+    rt.project = e.cwd
+    rt.projectFrom = ''
+    await projectHere($, rt).catch(() => undefined)
     await $.command.register({
       name: 'todo',
       description: rt.t.commandDescription,
@@ -1131,6 +1382,20 @@ export const register: Register = (on, rawOptions) => {
     return closed
   }).catch(($, e, next) => next(e))
 
+  // The ring moved in the pane. The note field it landed on is drawn for typing, taller, and the
+  // one it left as its text reads at rest. The move itself is never held up.
+  on('ui.focus', { requestId: PANE }, async ($, e, next) => {
+    const moved = await next(e)
+    if (moved.deny === undefined) {
+      const onto = e.element === undefined ? null : noteOfElement(e.element)
+      if (onto !== rt.focused) {
+        rt.focused = onto
+        await bump($).catch(() => undefined)
+      }
+    }
+    return moved
+  }).catch(($, e, next) => next(e))
+
   // The grip column posts the row it moved and where to.
   on('ui.message', async ($, e, next) => {
     const data = e.data as { kind?: unknown; from?: unknown; to?: unknown } | null
@@ -1157,6 +1422,8 @@ export const register: Register = (on, rawOptions) => {
       isRead: held.seen !== '',
       now: await $.clock.now(),
       columns: e.props.bodyColumns,
+      hasKeys: e.props.isFocused,
+      isTerminal: e.surface === 'terminal',
       hereCardId: cardOfSession(held.board, hereSessionId)?.id ?? null,
       hereSessionId,
       live: open,

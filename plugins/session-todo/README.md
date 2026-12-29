@@ -41,7 +41,7 @@ Once a session is linked to a topic, two lines stay above its prompt: the topic'
 
 ## The board
 
-The list is one order for all your projects. `Only <project>` shows the topics of the folder you are in, `All projects` shows every one.
+The list is one order for all your projects, and shows `All projects` until you choose `Only <project>`: the topics of the project this window belongs to.
 
 - **Add.** Type a title in the field at the top and press Enter. A topic made in a session that belongs to no topic yet takes that session and starts as `Doing`; any other starts as `To do` with no session. A session Claude has not answered in yet is not taken: it has no conversation to come back to.
 - **Reorder.** Drag the `::` at a card's left. In `Only <project>` the cards of other projects are not on screen but keep their places: only the card you drag moves, and it lands against the card you dragged it past.
@@ -54,8 +54,8 @@ The footer says how many sessions are backed up and how much room they take.
 Press a card to open it.
 
 - **Status**: `To do`, `Doing`, `Done`.
-- **Where it stands** and **What comes next**: two fields of free text. Enter saves; what you type is also saved by itself a moment after you stop.
-- **Sessions**: every session linked to the topic, by name, with its folder and when it was linked. The name is the one `/rename` gave it, else the title Claude Code gave it, else its first prompt. The session this window is in is marked `here`; one that another window has open is marked `open elsewhere`.
+- **Purpose**, **Where it stands** and **What comes next**: three fields of free text. The first says what the card is for, and may stay empty. A field that holds text has a `Clear` beside its name; pressed by mistake, `Undo clear` in the same place brings the text back (until you type something else there or leave the card). Enter saves, a backslash and then Enter (or alt+Enter) starts a new line; what you type is also saved by itself a moment after you stop. A field grows with its text, up to 24 rows, so what you wrote is not left out of sight below it.
+- **Sessions**: every session linked to the topic, by name, with its project's folder and when it was linked. A session's project is the folder Claude Code keeps its transcript under (the one it was started in, or last sent to with `/cd`), not a folder its shell later went into with `cd`. The name is the one `/rename` gave it, else the title Claude Code gave it, else its first prompt. The session this window is in is marked `here`; one that another window has open is marked `open elsewhere`.
 - **Link this session** attaches the session you are in. A session belongs to one topic at most, so it leaves any other.
 - **Put "next" in the prompt** copies what comes next into the prompt, for a new session that carries on.
 - **Order**: the stretch of the list around this card, two cards on each side, with `Up` and `Down`. The two buttons stay where they are while the list turns under them.
@@ -67,8 +67,8 @@ A session made by `/clear` or a fork has a new id and is not linked by itself: p
 
 `Go` on a session swaps the conversation in this window for that session's.
 
-- **Same folder**: it is swapped in directly.
-- **Another folder**: the window starts an empty conversation, runs the built-in `/cd` to that folder, swaps the session in, and removes the empty conversation's file. The empty conversation is there because `/cd` takes the conversation it is run in along to the new folder: this way the session you were in stays where it was. Where `/cd` does not exist, the resume command is copied to the clipboard instead.
+- **Same project**: it is swapped in directly.
+- **Another project**: the window starts an empty conversation, runs the built-in `/cd` to the folder of that session's project, swaps the session in, and removes the empty conversation's file. The empty conversation is there because `/cd` takes the conversation it is run in along to the new folder: this way the session you were in stays where it was. Where `/cd` does not exist, the resume command is copied to the clipboard instead.
 - **Open in another window**: Claude Code does not stop two windows from holding one session. Each writes to the same transcript and neither sees the other's turns. So `Go` asks a second time before it switches to a session marked `open elsewhere`.
 - **While Claude is answering**, the swap is refused. Wait for the turn to end.
 
@@ -106,6 +106,8 @@ Uninstalling the mod leaves `session-todo/` as it is. The copies in `sessions/` 
 - **Copies are not removed by themselves**, for `Done` topics either. Unlink the session or delete the card to free the room.
 - **Two windows.** A change made in one window shows in the others within about 5 seconds. Two windows writing at once do not overwrite each other: a write lands only while the file stands as it was read, and is applied again otherwise.
 - **A session's name is read from the ends of its transcript** (the last 1 MiB, then the first 256 KiB). A name written only in the middle of a longer file is missed until the next turn writes it again.
+- **A session's project is told from the folder its transcript lies in.** The folder it stands in and each folder above it are tried first, then the folders its transcript says it stood in. Where none fits (a path so long that Claude Code shortened the folder's name, say), the folder recorded when it was linked stays, and `Go` may not find the session: use `/resume` then.
+- **Windows left open across an upgrade.** A version before 0.1.2 does not know "Purpose" and drops it when it saves the board. After upgrading, run `/reload-plugins` in every window still open.
 - **Where the board is drawn.** In the fullscreen interface it sits beside the conversation; in the classic one it is drawn above the prompt. `/todo doctor` says which you have.
 - **If dragging does nothing in your terminal**, a card's `Up` and `Down` do the same.
 - **Built and used on Windows 11 in Windows Terminal.** macOS, Linux and other terminals have not been run. The path handling for them is covered by unit tests only. Reports are welcome.

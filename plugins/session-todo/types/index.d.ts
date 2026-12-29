@@ -1,7 +1,11 @@
 /** A session attached to a card. Its id is the name of its transcript file. */
 export type LinkedSession = {
   id: string
-  /** The folder the session ran in when it was linked: where `claude --resume` has to start. */
+  /**
+   * The folder the session belongs to: the one the engine keeps its transcript under, and so where
+   * `claude --resume` has to start. Not always where the session stands: a `cd` in its shell moves
+   * it about, and its transcript stays under the folder it was started in or last sent to by `/cd`.
+   */
   project: string
   /** The transcript file, as the engine named it when the session was linked. */
   transcriptPath: string
@@ -18,11 +22,13 @@ export type LiveSession = { sessionId: string; name: string | null; cwd: string 
 
 export type CardStatus = 'todo' | 'doing' | 'done'
 
-/** One topic: what it is, where it stands, what comes next, and the sessions it was worked on in. */
+/** One topic: what it is, what it is for, where it stands, what comes next, and the sessions it was worked on in. */
 export type Card = {
   id: string
   title: string
   status: CardStatus
+  /** What the card is for, in the person's own words. Empty until they say. */
+  purpose: string
   /** Where the work got to, in the person's own words. */
   progress: string
   /** What to do next, in the person's own words. */
@@ -63,7 +69,7 @@ declare module 'claude-code' {
     'session-todo': {
       snapshot: Shaped<BoardSnapshot>
       view: Shaped<View>
-      /** False: only the cards of the folder this session runs in. */
+      /** False: only the cards of the project this session belongs to. Every project's until the person says. */
       isAllProjects: boolean
       isDoneShown: boolean
       /** Bumped when the session this process runs changes, so the drawings read its id again. */

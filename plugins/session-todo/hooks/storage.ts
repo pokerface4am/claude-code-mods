@@ -7,7 +7,7 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import { baseName, configDirOf, dirOf, EMPTY, firstPromptIn, isPastKeeping, isSessionId, joinPath, nameIn, needsBackup, parseBoard, parseLive, samePath, serialize } from './core'
+import { baseName, configDirOf, cwdsIn, dirOf, EMPTY, firstPromptIn, isPastKeeping, isSessionId, joinPath, nameIn, needsBackup, parseBoard, parseLive, projectDirOf, samePath, serialize } from './core'
 import type { FileFacts } from './core'
 import type { BackupStats, Board, LinkedSession, LiveSession } from '../types'
 
@@ -242,6 +242,42 @@ export async function readSessionName($: EngineInterface, path: string): Promise
   } catch {
     return null
   }
+}
+
+/**
+ * The folder a session belongs to, found from where its transcript lies. The folders given are
+ * tried first, with those above them, and cost nothing; only when none of them is it does this
+ * read the transcript (or `fallback`, its backup, where the transcript is gone) for the folders
+ * the session stood in: its start names the one it was started in, its end the one it was last
+ * in. Null when the folder cannot be told.
+ */
+export async function findProjectDir(
+  $: EngineInterface,
+  transcriptPath: string,
+  hints: readonly string[],
+  fallback?: string,
+): Promise<string | null> {
+  if (transcriptPath === '') return null
+  const hinted = projectDirOf(transcriptPath, hints)
+  if (hinted !== null) return hinted
+  for (const path of [transcriptPath, fallback]) {
+    if (path === undefined) continue
+    const facts = await factsOf($, path)
+    if (facts === null || facts.size === 0) continue
+    try {
+      const head = await $.fs.read(path, { offset: 0, length: Math.min(facts.size, HEAD_BYTES) })
+      const fromHead = projectDirOf(transcriptPath, cwdsIn(head))
+      if (fromHead !== null) return fromHead
+      if (facts.size <= HEAD_BYTES) return null
+      const length = Math.min(facts.size, TAIL_BYTES)
+      const tail = await $.fs.read(path, { offset: facts.size - length, length })
+      // the latest first: where the session stood last is under the folder it belongs to now
+      return projectDirOf(transcriptPath, cwdsIn(tail).reverse())
+    } catch {
+      // a file that cannot be read tells nothing
+    }
+  }
+  return null
 }
 
 /**

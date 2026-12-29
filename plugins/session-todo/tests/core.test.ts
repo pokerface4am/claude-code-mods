@@ -3,26 +3,35 @@ import { describe, expect, test } from 'claude-code/testing'
 import {
   addCard,
   ago,
+  ancestorsOf,
   applyDrafts,
   cardOfSession,
   cellWidth,
   configDirOf,
+  cwdsIn,
   draftKey,
+  elementKey,
   EMPTY,
+  fieldRows,
   firstLine,
   firstPromptIn,
   fit,
   fitStart,
+  insertedAt,
   isBehind,
   linkSession,
   moveWithin,
   nameIn,
   isPastKeeping,
   needsBackup,
+  noteFieldOf,
+  noteOfElement,
   parseArgs,
   parseBoard,
   parseLive,
   patchCard,
+  projectDirOf,
+  projectFolderOf,
   projectsOf,
   relocateSession,
   removeCard,
@@ -31,9 +40,12 @@ import {
   serialize,
   sessionForNewCard,
   setSessionNames,
+  setSessionProjects,
   unlinkSession,
   visible,
   wheelOf,
+  withNewLine,
+  wrappedRows,
 } from '../hooks/core'
 import { messages } from '../hooks/messages'
 import type { Board, LinkedSession } from '../types'
@@ -151,15 +163,41 @@ describe('session-todo core', () => {
     expect(changed.cards[0]!.touchedAt).toBe(99)
   })
 
-  test('typed progress and next are saved; a typed title is not', () => {
+  test('typed purpose, progress and next are saved; a typed title is not', () => {
     const drafts = [
+      [draftKey('a', 'purpose'), 'what for'],
       [draftKey('a', 'progress'), 'half way'],
       [draftKey('a', 'next'), 'the rest'],
       [draftKey('a', 'title'), 'not this'],
       ['new', 'nor this'],
     ] as const
     const saved = applyDrafts(board(), drafts, 77).cards[0]!
-    expect([saved.progress, saved.next, saved.title]).toEqual(['half way', 'the rest', 'A'])
+    expect([saved.purpose, saved.progress, saved.next, saved.title]).toEqual(['what for', 'half way', 'the rest', 'A'])
+    expect(noteFieldOf(draftKey('c1', 'purpose'))).toBe('purpose')
+    expect(noteFieldOf(draftKey('c1', 'title'))).toBeNull()
+    expect(noteFieldOf('new')).toBeNull()
+    // a pane element's key names its field first, a draft's its card first
+    expect(noteOfElement('progress:c1')).toBe(draftKey('c1', 'progress'))
+    expect(noteOfElement('title:c1')).toBeNull()
+    expect(noteOfElement('new')).toBeNull()
+    // after each Enter a field is drawn under a key that tells its turn: the draft is the same one
+    expect(elementKey('c1', 'next', 0)).toBe('next:c1')
+    expect(elementKey('c1', 'next', 3)).toBe('next:c1~3')
+    expect(noteOfElement(elementKey('c1', 'next', 3))).toBe(draftKey('c1', 'next'))
+    expect(noteOfElement(elementKey('c1', 'title', 2))).toBeNull()
+  })
+
+  test('a field is as tall as its text wrapped, with a row to spare while it is typed in', () => {
+    expect(wrappedRows('', 10)).toBe(1)
+    expect(wrappedRows('abcdefghij', 10)).toBe(1)
+    expect(wrappedRows('abcdefghijk', 10)).toBe(2)
+    // a wide character is never split over two rows
+    expect(wrappedRows('备忘录备忘录', 5)).toBe(3)
+    expect(wrappedRows('a\n\nb', 10)).toBe(3)
+    expect(fieldRows('', 10, 0, 2, 24)).toBe(2)
+    expect(fieldRows('abcdefghijk', 10, 0, 2, 24)).toBe(2)
+    expect(fieldRows('abcdefghijk', 10, 1, 2, 24)).toBe(3)
+    expect(fieldRows('x\n'.repeat(40), 10, 1, 2, 24)).toBe(24)
   })
 
   test('the list shows this project, done cards apart', () => {
@@ -268,6 +306,75 @@ describe('session-todo core', () => {
     expect(odd.cards).toHaveLength(1)
     expect(odd.cards[0]!.sessions.map(s => s.id)).toEqual(['ok'])
     expect(odd.cards[0]!.status).toBe('todo')
+  })
+
+  test('a backslash typed just before Enter is a new line, where it was typed', () => {
+    expect(insertedAt('ab', 'a\\b')).toEqual({ at: 1, char: '\\' })
+    expect(insertedAt('ab', 'ab\\')).toEqual({ at: 2, char: '\\' })
+    expect(insertedAt('', 'x')).toEqual({ at: 0, char: 'x' })
+    // two characters at once, one taken out, another text altogether: not one character put in
+    expect(insertedAt('ab', 'abcd')).toBeNull()
+    expect(insertedAt('abc', 'ab')).toBeNull()
+    expect(insertedAt('abc', 'xbcd')).toBeNull()
+
+    expect(withNewLine('a\\b', { at: 1, char: '\\' })).toBe('a\nb')
+    expect(withNewLine('ab\\', { at: 2, char: '\\' })).toBe('ab\n')
+    // with no edit to go by, a backslash at the end counts; one elsewhere is a backslash
+    expect(withNewLine('ab\\', null)).toBe('ab\n')
+    expect(withNewLine('a\\b', null)).toBeNull()
+    expect(withNewLine('a\\b', { at: 2, char: 'b' })).toBeNull()
+    expect(withNewLine('ab', { at: 1, char: 'b' })).toBeNull()
+  })
+
+  test('what a later version wrote beside the fields known here is kept, and a card of before has no purpose yet', () => {
+    const source =
+      '{"shape":1,"cards":[{"id":"x","title":"X","later":{"a":1},"sessions":[{"id":"s","project":"/p","transcriptPath":"/t/s.jsonl","linkedAt":1,"pinned":true}]}]}'
+    const read = parseBoard(source)
+    expect(read.cards[0]!.purpose).toBe('')
+    const written = JSON.parse(serialize(patchCard(read, 'x', { purpose: '为了什么' }, 5))) as { cards: Record<string, unknown>[] }
+    expect(written.cards[0]!.later).toEqual({ a: 1 })
+    expect(written.cards[0]!.purpose).toBe('为了什么')
+    expect((written.cards[0]!.sessions as Record<string, unknown>[])[0]!.pinned).toBe(true)
+  })
+
+  test('the folder a session belongs to is told from where its transcript lies', () => {
+    expect(projectFolderOf('D:\\work\\my_app\\.wt')).toBe('D--work-my-app--wt')
+    expect(projectFolderOf('/work/a')).toBe('-work-a')
+    expect(ancestorsOf('D:\\work\\a\\sub')).toEqual(['D:\\work\\a\\sub', 'D:\\work\\a', 'D:\\work', 'D:\\'])
+    expect(ancestorsOf('/work/a')).toEqual(['/work/a', '/work', '/'])
+    expect(ancestorsOf('')).toEqual([])
+
+    const transcript = 'C:\\Users\\u\\.claude\\projects\\D--work-a\\s1.jsonl'
+    // the session stands in a part of its project: the folder above that fits is the one
+    expect(projectDirOf(transcript, ['D:\\work\\a\\packages\\core'])).toBe('D:\\work\\a')
+    expect(projectDirOf(transcript, ['D:\\work\\a'])).toBe('D:\\work\\a')
+    expect(projectDirOf(transcript, ['d:\\work\\a\\x'])).toBe('d:\\work\\a')
+    // it stands outside its project: that folder is not it, and one given after it may be
+    expect(projectDirOf(transcript, ['D:\\other\\place'])).toBeNull()
+    expect(projectDirOf(transcript, ['D:\\other\\place', 'D:\\work\\a'])).toBe('D:\\work\\a')
+    expect(projectDirOf('', ['D:\\work\\a'])).toBeNull()
+    expect(projectDirOf('/home/u/.claude/projects/-work-a/s1.jsonl', ['/work/a/deep/er'])).toBe('/work/a')
+    // a path is told from the case of its letters where there is no drive
+    expect(projectDirOf('/home/u/.claude/projects/-work-a/s1.jsonl', ['/Work/a'])).toBeNull()
+  })
+
+  test('the folders a transcript says its session stood in, each once, a quoted one never', () => {
+    const source = [
+      JSON.stringify({ type: 'user', cwd: 'D:\\work\\a', message: { content: 'it said "cwd":"D:\\fake" to me' } }),
+      JSON.stringify({ type: 'assistant', cwd: 'D:\\work\\a\\sub' }),
+      JSON.stringify({ type: 'assistant', cwd: 'D:\\work\\a' }),
+      '{"type":"user","cwd":"D:\\\\wor',
+    ].join('\n')
+    expect(cwdsIn(source)).toEqual(['D:\\work\\a', 'D:\\work\\a\\sub'])
+    expect(cwdsIn('')).toEqual([])
+  })
+
+  test('folders found for sessions are taken up, and the same board comes back when none is new', () => {
+    const b = linkSession(board(), 'a', session('s1', 'D:\\work\\a\\sub'), 30)
+    const mended = setSessionProjects(b, new Map([['s1', 'D:\\work\\a']]))
+    expect(mended.cards[0]!.sessions[0]!.project).toBe('D:\\work\\a')
+    expect(setSessionProjects(mended, new Map([['s1', 'd:/work/a']]))).toBe(mended)
+    expect(setSessionProjects(mended, new Map([['other', 'D:\\x']]))).toBe(mended)
   })
 
   test('paths', () => {

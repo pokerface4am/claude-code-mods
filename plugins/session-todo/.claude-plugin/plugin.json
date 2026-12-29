@@ -1,6 +1,6 @@
 {
   "name": "session-todo",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A board of topics beside the chat, each with its sessions, where you got to and what comes next: /todo opens it, /todo add <title> adds one. Linked sessions are backed up so the 30-day cleanup cannot take them",
   "author": { "name": "PokerFace4am", "url": "https://x.com/4amPokerFace" },
   "homepage": "https://github.com/pokerface4am/claude-code-mods",

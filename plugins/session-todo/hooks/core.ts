@@ -13,11 +13,28 @@ const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
 const time = (v: unknown, otherwise: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : otherwise)
 
+const SESSION_KEYS = ['id', 'project', 'transcriptPath', 'linkedAt', 'name']
+const CARD_KEYS = ['id', 'title', 'status', 'purpose', 'progress', 'next', 'project', 'createdAt', 'touchedAt', 'sessions']
+
+/**
+ * What a record holds beside the fields this version knows. It is kept as found and written back,
+ * so a board a later version wrote to loses nothing when this one writes it.
+ */
+function restOf(r: Record<string, unknown>, known: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(r).filter(([key]) => !known.includes(key)))
+}
+
 function sessionOf(raw: unknown): LinkedSession | null {
   if (typeof raw !== 'object' || raw === null) return null
   const r = raw as Record<string, unknown>
   if (typeof r.id !== 'string' || !SESSION_ID.test(r.id)) return null
-  const held: LinkedSession = { id: r.id, project: text(r.project), transcriptPath: text(r.transcriptPath), linkedAt: time(r.linkedAt, 0) }
+  const held: LinkedSession = {
+    ...restOf(r, SESSION_KEYS),
+    id: r.id,
+    project: text(r.project),
+    transcriptPath: text(r.transcriptPath),
+    linkedAt: time(r.linkedAt, 0),
+  }
   return typeof r.name === 'string' && r.name !== '' ? { ...held, name: r.name } : held
 }
 
@@ -29,9 +46,11 @@ function cardOf(raw: unknown): Card | null {
   const createdAt = time(r.createdAt, 0)
   const sessions = Array.isArray(r.sessions) ? r.sessions.map(sessionOf).filter((s): s is LinkedSession => s !== null) : []
   return {
+    ...restOf(r, CARD_KEYS),
     id: r.id,
     title: r.title,
     status,
+    purpose: text(r.purpose),
     progress: text(r.progress),
     next: text(r.next),
     project: text(r.project),
@@ -88,6 +107,73 @@ export function configDirOf(transcriptPath: string): string | null {
 
 export const isSessionId = (id: string): boolean => SESSION_ID.test(id)
 
+// ---------------------------------------------------------------- the project a session belongs to
+//
+// The engine keeps a session's transcript under the folder the session was started in, or last
+// sent to by `/cd`. It swaps a window only among the sessions of the folder the window belongs to.
+// Where the session stands is another matter: a `cd` in its shell moves it about and moves no
+// transcript. So "the session's project" is read from where its transcript lies, never from where
+// the session happens to stand.
+
+/** The name of the folder the engine keeps a project's transcripts in: its path, each character that is no letter or digit a hyphen. */
+export function projectFolderOf(dir: string): string {
+  return dir.replace(/[^A-Za-z0-9]/g, '-')
+}
+
+/** A folder and each folder above it, nearest first. A root keeps its slash (`D:\`, `/`), as the engine spells one. */
+export function ancestorsOf(dir: string): string[] {
+  const out: string[] = []
+  let at = dir
+  while (at !== '' && out.length < 64) {
+    out.push(at)
+    const trimmed = at.replace(/[\\/]+$/, '')
+    const cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+    if (cut < 0) break
+    const isRoot = cut === 0 || /^[A-Za-z]:$/.test(trimmed.slice(0, cut))
+    const up = trimmed.slice(0, isRoot ? cut + 1 : cut)
+    if (up === at) break
+    at = up
+  }
+  return out
+}
+
+/** Whether a folder of transcripts is the one the engine keeps for a project. A drive path is of either case. */
+export function isFolderOf(folder: string, dir: string): boolean {
+  const named = projectFolderOf(dir)
+  return named === folder || (/^[A-Za-z]:/.test(dir) && named.toLowerCase() === folder.toLowerCase())
+}
+
+/**
+ * The folder a session belongs to: of the folders given and those above each, the first whose
+ * transcripts the engine keeps where this transcript lies. Null when none of them is it. The
+ * folders above count because a session mostly strays downwards, into a part of its project.
+ */
+export function projectDirOf(transcriptPath: string, candidates: readonly string[]): string | null {
+  const folder = baseName(dirOf(transcriptPath))
+  if (folder === '') return null
+  for (const candidate of candidates) {
+    for (const dir of ancestorsOf(candidate)) {
+      if (isFolderOf(folder, dir)) return dir
+    }
+  }
+  return null
+}
+
+/** The folders a piece of a transcript says its session stood in, each once, in the order met. */
+export function cwdsIn(source: string): string[] {
+  const out: string[] = []
+  for (const found of source.matchAll(/"cwd":("(?:[^"\\]|\\.)*")/g)) {
+    try {
+      const dir: unknown = JSON.parse(found[1]!)
+      if (typeof dir === 'string' && dir !== '' && !out.includes(dir)) out.push(dir)
+    } catch {
+      // the piece ended inside this one
+    }
+    if (out.length >= 64) break
+  }
+  return out
+}
+
 /** What a person pastes into a shell to come back to a session. PowerShell, bash and zsh all read it. */
 export function resumeCommand(project: string, id: string): string {
   return `cd "${project}"; claude --resume ${id}`
@@ -126,6 +212,7 @@ export function addCard(
     id: card.id,
     title: card.title,
     status: card.session === null ? 'todo' : 'doing',
+    purpose: '',
     progress: '',
     next: '',
     project: card.project,
@@ -140,7 +227,7 @@ export function addCard(
 export function patchCard(
   board: Board,
   id: string,
-  patch: Partial<Pick<Card, 'title' | 'status' | 'progress' | 'next'>>,
+  patch: Partial<Pick<Card, 'title' | 'status' | 'purpose' | 'progress' | 'next'>>,
   now: number,
 ): Board {
   const card = findCard(board, id)
@@ -272,16 +359,32 @@ export function parseLive(source: string): LiveSession | null {
   }
 }
 
+/** Changes the sessions `change` answers anew. The same board comes back when it answers none anew. */
+function mapSessions(board: Board, change: (session: LinkedSession) => LinkedSession): Board {
+  let isChanged = false
+  const cards = board.cards.map(card => {
+    const sessions = card.sessions.map(change)
+    if (sessions.every((session, k) => session === card.sessions[k])) return card
+    isChanged = true
+    return { ...card, sessions }
+  })
+  return isChanged ? { ...board, cards } : board
+}
+
 /** Takes up the names read for a card's sessions. The same board comes back when none is new. */
 export function setSessionNames(board: Board, names: ReadonlyMap<string, string>): Board {
-  const isNew = (s: LinkedSession): boolean => names.has(s.id) && names.get(s.id) !== s.name
-  if (!board.cards.some(card => card.sessions.some(isNew))) return board
-  return {
-    ...board,
-    cards: board.cards.map(card =>
-      card.sessions.some(isNew) ? { ...card, sessions: card.sessions.map(s => (isNew(s) ? { ...s, name: names.get(s.id)! } : s)) } : card,
-    ),
-  }
+  return mapSessions(board, s => (names.has(s.id) && names.get(s.id) !== s.name ? { ...s, name: names.get(s.id)! } : s))
+}
+
+/**
+ * Takes up the folders found for sessions a card recorded another folder for (where the session
+ * stood when it was linked, say). The same board comes back when none is new.
+ */
+export function setSessionProjects(board: Board, projects: ReadonlyMap<string, string>): Board {
+  return mapSessions(board, s => {
+    const found = projects.get(s.id)
+    return found === undefined || found === '' || samePath(found, s.project) ? s : { ...s, project: found }
+  })
 }
 
 /**
@@ -300,16 +403,25 @@ export function projectsOf(card: Card): string[] {
 /** Text typed in a card's fields and not saved yet, as `[cardId:field, text]`. */
 export type Draft = readonly [key: string, value: string]
 
-export const draftKey = (cardId: string, field: 'title' | 'progress' | 'next'): string => `${cardId}:${field}`
+/** The fields of a card that hold several lines, in the order a card shows them. */
+export const NOTE_FIELDS = ['purpose', 'progress', 'next'] as const
+export type NoteField = (typeof NOTE_FIELDS)[number]
 
-/** Saves the typed `progress` and `next` texts. A title is saved only when its field is submitted. */
+export const draftKey = (cardId: string, field: 'title' | NoteField): string => `${cardId}:${field}`
+
+/** The note field a draft's key names, or null for a title's or the new topic's. */
+export function noteFieldOf(key: string): NoteField | null {
+  const field = key.slice(key.lastIndexOf(':') + 1)
+  return key.includes(':') && (NOTE_FIELDS as readonly string[]).includes(field) ? (field as NoteField) : null
+}
+
+/** Saves the typed `purpose`, `progress` and `next` texts. A title is saved only when its field is submitted. */
 export function applyDrafts(board: Board, drafts: readonly Draft[], now: number): Board {
   let out = board
   for (const [key, value] of drafts) {
-    const cut = key.lastIndexOf(':')
-    const field = key.slice(cut + 1)
-    if (cut < 0 || (field !== 'progress' && field !== 'next')) continue
-    out = patchCard(out, key.slice(0, cut), { [field]: value }, now)
+    const field = noteFieldOf(key)
+    if (field === null) continue
+    out = patchCard(out, key.slice(0, key.lastIndexOf(':')), { [field]: value }, now)
   }
   return out
 }
@@ -421,6 +533,70 @@ export function cellWidth(s: string): number {
   let n = 0
   for (const ch of s) n += isWide(ch.codePointAt(0)!) ? 2 : 1
   return n
+}
+
+/** Rows a text takes wrapped at `width` cells: each of its lines one at least, a wide character never split. */
+export function wrappedRows(s: string, width: number): number {
+  const room = Math.max(2, width)
+  let rows = 0
+  for (const line of s.split('\n')) {
+    let used = 0
+    rows += 1
+    for (const ch of line) {
+      const w = isWide(ch.codePointAt(0)!) ? 2 : 1
+      if (used + w > room) {
+        rows += 1
+        used = 0
+      }
+      used += w
+    }
+  }
+  return rows
+}
+
+/**
+ * How tall a field is drawn for its text: the rows the text wraps onto at `width` and `spare`
+ * more (a row to go on typing in), between `min` and `max`. A field shows only its first rows
+ * once the keys have left it, so one drawn shorter than its text hides the end of what was typed.
+ */
+export function fieldRows(s: string, width: number, spare: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, wrappedRows(s, width) + spare))
+}
+
+/** The one character an edit put into a text, and where; null for any other edit. */
+export function insertedAt(before: string, after: string): { at: number; char: string } | null {
+  if (after.length !== before.length + 1) return null
+  let at = 0
+  while (at < before.length && before[at] === after[at]) at++
+  return after.slice(at + 1) === before.slice(at) ? { at, char: after[at]! } : null
+}
+
+/**
+ * A text submitted with a backslash typed just before Enter, as the text with a new line in the
+ * backslash's place: what a field of several rows makes of those two keys by itself, done here
+ * for a field that takes Enter as submit whatever stands before it. `last` is the last edit when
+ * it put one character in; without it, a backslash at the text's end counts. Null: a plain Enter.
+ */
+export function withNewLine(value: string, last: { at: number; char: string } | null): string | null {
+  const at = last !== null && last.char === '\\' && value[last.at] === '\\' ? last.at : value.endsWith('\\') ? value.length - 1 : -1
+  return at < 0 ? null : `${value.slice(0, at)}\n${value.slice(at + 1)}`
+}
+
+/**
+ * The key a card's field is drawn under: its field, its card, and from the first Enter in it on,
+ * which drawing of it this is (`progress:<card>`, then `progress:<card>~1`). A field is drawn as a
+ * new element after each Enter, see `turn` in the hooks.
+ */
+export function elementKey(cardId: string, field: 'title' | NoteField, turn: number): string {
+  return turn > 0 ? `${field}:${cardId}~${turn}` : `${field}:${cardId}`
+}
+
+/** The draft a pane element's key names when it is a card's note field, whichever drawing of it; else null. */
+export function noteOfElement(element: string): string | null {
+  const cut = element.indexOf(':')
+  const field = element.slice(0, Math.max(0, cut))
+  if (!(NOTE_FIELDS as readonly string[]).includes(field)) return null
+  return draftKey(element.slice(cut + 1).replace(/~\d+$/, ''), field as NoteField)
 }
 
 /** The text cut to `max` cells, an ellipsis in its last one when it was cut. */
