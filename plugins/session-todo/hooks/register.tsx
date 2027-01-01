@@ -7,7 +7,9 @@ import {
   applyDrafts,
   baseName,
   cardOfSession,
+  cardsOpenElsewhere,
   cellWidth,
+  cleanNote,
   cleanTitle,
   dirOf,
   draftKey,
@@ -22,6 +24,7 @@ import {
   formatBytes,
   isBehind,
   isFolderOf,
+  isSameLive,
   linkSession,
   moveWithin,
   newCardId,
@@ -33,8 +36,10 @@ import {
   projectsOf,
   relocateSession,
   removeCard,
+  restKey,
   resumeCommand,
   samePath,
+  sectionOf,
   sessionForNewCard,
   setSessionNames,
   setSessionProjects,
@@ -45,7 +50,7 @@ import {
   withNewLine,
   wrappedRows,
 } from './core'
-import type { NoteField, WheelRow } from './core'
+import type { NoteField, Section, WheelRow } from './core'
 import { fixedLang, langOfLocale, messages } from './messages'
 import type { Lang, Messages } from './messages'
 import {
@@ -96,10 +101,20 @@ const NOTE_MAX_ROWS = 24
  * wider than its site to push it out of sight. A field of one line draws a single mark for Enter
  * instead, wraps its text over as many rows as it needs, across the whole width, and takes a new
  * line from alt+Enter. What it lacks is done here: a backslash before Enter is taken as a new
- * line (withNewLine). At rest it would show one row, cut short, so a field the keys have left is
- * drawn as one of several rows again, which shows its whole text.
+ * line (withNewLine).
+ *
+ * At rest it would show one row, cut short. Nor is a note at rest a field of several rows: such
+ * a field shows as many rows as it was given and no more, and how many a text needs only the
+ * terminal knows (it breaks lines at spaces, and a pasted line break its own way), so a count
+ * made here came out a row short and the end of the text could not be seen. At rest the terminal
+ * draws a note as its text, which it wraps itself and shows whole however long; a press on the
+ * text makes it the field to type in (editNote).
  */
 const ONE_LINE = 0
+
+/** The colour of what this window's own session is on, and of what another window has open. */
+const HERE_COLOR = 'claude'
+const ELSEWHERE_COLOR = 'success'
 
 const NO_BOARD: BoardSnapshot = { board: EMPTY, error: null, seen: '' }
 const LIST: View = { kind: 'list' }
@@ -322,10 +337,14 @@ async function mendProjects($: EngineInterface, rt: Runtime, sessions: readonly 
   if (found.size > 0) await change($, rt, board => setSessionProjects(board, found))
 }
 
-/** Reads which sessions are open on this machine now into the state the card view draws from. */
+/**
+ * Reads which sessions are open on this machine now into the state the list and the card view
+ * draw from. Only a change is taken up, so a reading that says what the last one said draws
+ * nothing again.
+ */
 async function refreshLive($: EngineInterface, rt: Runtime): Promise<LiveSession[]> {
   const open = await liveSessions($, await rootOf($, rt))
-  await update($, live, () => open)
+  if (!isSameLive(open, await read($, live))) await update($, live, () => open)
   return open
 }
 
@@ -359,10 +378,21 @@ async function refreshCardInfo($: EngineInterface, rt: Runtime, cardId: string):
   await mendProjects($, rt, card.sessions)
 }
 
-/** This session as a card would link it, or null while it holds no conversation to come back to. */
-async function hereSession($: EngineInterface, rt: Runtime): Promise<LinkedSession | null> {
+/**
+ * This session as a card would link it. Null for a session that keeps no transcript on this
+ * machine, and, unless `isEmptyTaken`, for one the model has not answered in yet.
+ *
+ * A card a person makes takes the session it was made in only once there is a conversation in
+ * it: a window opened to note a few topics down is not the place any of them is worked on. A
+ * person who presses "link this session" has said which session they mean, so that press takes
+ * an empty one too: a session just opened for the card's work, named with /rename or not yet.
+ * The engine writes such a session's transcript with its first record (a /rename is one), and
+ * until then there is nothing to copy or to come back to, which the backup and Go both allow for.
+ */
+async function hereSession($: EngineInterface, rt: Runtime, isEmptyTaken = false): Promise<LinkedSession | null> {
   const { transcriptPath } = await $.session.info()
-  if (transcriptPath === '' || !(await hasConversation($))) return null
+  if (transcriptPath === '') return null
+  if (!isEmptyTaken && !(await hasConversation($))) return null
   const session: LinkedSession = { id: await $.session.id(), project: await projectHere($, rt), transcriptPath, linkedAt: await $.clock.now() }
   try {
     const name = await nameOf($, rt, session)
@@ -426,11 +456,33 @@ async function typedInField($: EngineInterface, rt: Runtime, value: string): Pro
   }
 }
 
-async function showList($: EngineInterface, rt: Runtime): Promise<void> {
+/**
+ * Brings a card's row to the middle of the list's window, its neighbours on both sides. The
+ * list starts at its top each time the pane opens on it or comes back to it from a card (the
+ * terminal keeps no place in a drawing it is not showing), and a person then has to look for
+ * the place they were at: the card they are on, or came from, says where that is. A list that
+ * fits its window does not move, and a card the list does not draw (a done one, folded away)
+ * leaves it where it is.
+ */
+async function reveal($: EngineInterface, cardId: string | null | undefined): Promise<void> {
+  if (cardId === null || cardId === undefined) return
+  try {
+    await $.ui.scroll({ in: PANE, to: { key: `card:${cardId}` }, block: 'center' })
+  } catch {
+    // no such row, or no pane up: the list stays as it is
+  }
+}
+
+/** Shows the list, with the row of `from`, the card the person comes back from, in its window. */
+async function showList($: EngineInterface, rt: Runtime, from?: string): Promise<void> {
   rt.focused = null
   rt.cleared = null
   await saveDrafts($, rt, false)
+  // what the last press in a card came to is said in that card, not over the list
+  await say($, null)
   await update($, view, () => LIST)
+  void refreshLive($, rt).catch(() => undefined)
+  await reveal($, from)
 }
 
 async function showCard($: EngineInterface, rt: Runtime, id: string): Promise<void> {
@@ -457,17 +509,22 @@ async function closePane($: EngineInterface, rt: Runtime): Promise<void> {
   await bump($)
 }
 
-/** The press on the line above the prompt: opens the pane on this session's card, and closes the pane when it is up. */
+/**
+ * The press on the line above the prompt: opens the pane on the list, this session's card in its
+ * window, and closes the pane when it is up. The list, not the card: the line above the prompt
+ * already says what the card says, and the list is where a person sees what else there is to do.
+ */
 async function togglePane($: EngineInterface, rt: Runtime, cardId: string): Promise<void> {
   if (await isPaneUp($)) {
     await closePane($, rt)
     return
   }
-  await showCard($, rt, cardId)
+  await showList($, rt).catch(() => undefined)
   await refresh($, rt)
   void refreshStats($, rt)
   await $.ui.open({ id: PANE, title: rt.t.paneTitle, columns: 48, rows: 16 })
   await bump($)
+  await reveal($, cardId)
 }
 
 async function setStatus($: EngineInterface, rt: Runtime, id: string, status: CardStatus): Promise<void> {
@@ -489,15 +546,42 @@ async function drawAnew($: EngineInterface, rt: Runtime, cardId: string, field: 
   const key = draftKey(cardId, field)
   const turn = (rt.turns.get(key) ?? 0) + 1
   rt.turns.set(key, turn)
+  // A note is a field only while it is the one typed in (at rest the terminal draws its text),
+  // so it is made that one before it is drawn: the ring can be sent only to what is on screen.
+  if (field !== 'title') rt.focused = key
   await bump($)
+  let isIn = false
   try {
-    const moved = await $.ui.focus({ requestId: PANE, key: elementKey(cardId, field, turn) })
-    if (moved.deny !== undefined || field === 'title') return
-    // a note field with the keys is drawn as one to type in, whatever the move was reported as
-    rt.focused = key
-    await bump($)
+    isIn = (await $.ui.focus({ requestId: PANE, key: elementKey(cardId, field, turn) })).deny === undefined
   } catch {
-    // the pane gave the keys up meanwhile: the field is drawn at rest, its text in it
+    // the pane gave the keys up meanwhile
+  }
+  if (field === 'title') return
+  // without the keys it is drawn at rest, its text in it
+  if (!isIn && rt.focused === key) rt.focused = null
+  await bump($)
+}
+
+/**
+ * Makes a note the field to type in, at a press on its text. The pane takes the keyboard first
+ * when it does not hold it: a press reaches a button in a pane without the keys, and the ring
+ * can be sent only within a pane that has them.
+ */
+async function editNote($: EngineInterface, rt: Runtime, cardId: string, name: NoteField): Promise<void> {
+  const key = draftKey(cardId, name)
+  const hasKeys = (await $.ui.panes()).some(pane => pane.id === PANE && pane.isFocused)
+  if (!hasKeys) await $.ui.open({ id: PANE, title: rt.t.paneTitle, focus: true, columns: 48, rows: 16 })
+  rt.focused = key
+  await bump($)
+  let isIn = false
+  try {
+    isIn = (await $.ui.focus({ requestId: PANE, key: elementKey(cardId, name, rt.turns.get(key) ?? 0) })).deny === undefined
+  } catch {
+    // no keys to be had (no surface takes them): the note stays as its text
+  }
+  if (!isIn && rt.focused === key) {
+    rt.focused = null
+    await bump($)
   }
 }
 
@@ -545,9 +629,9 @@ async function rename($: EngineInterface, rt: Runtime, id: string, raw: string):
 }
 
 async function linkHere($: EngineInterface, rt: Runtime, cardId: string): Promise<void> {
-  const here = await hereSession($, rt)
+  const here = await hereSession($, rt, true)
   if (here === null) {
-    await say($, rt.t.cannotLinkEmpty)
+    await say($, rt.t.cannotLink)
     return
   }
   await change($, rt, board => linkSession(board, cardId, here, here.linkedAt))
@@ -572,20 +656,23 @@ async function deleteCard($: EngineInterface, rt: Runtime, card: Card): Promise<
   await refreshStats($, rt)
 }
 
-/** The ids the list shows above its done cards, in the order it shows them. */
-async function shownIds($: EngineInterface, rt: Runtime): Promise<string[]> {
+/** The ids one stretch of the list shows (the cards under way, or those done), in the order it shows them. */
+async function shownIds($: EngineInterface, rt: Runtime, section: Section): Promise<string[]> {
   const held = await read($, snapshot)
   const isAll = await read($, isAllProjects)
-  return visible(held.board, isAll ? null : rt.project).active.map(c => c.id)
+  return visible(held.board, isAll ? null : rt.project)[section].map(c => c.id)
 }
 
-async function moveShown($: EngineInterface, rt: Runtime, from: number, to: number): Promise<void> {
-  const ids = await shownIds($, rt)
+async function moveShown($: EngineInterface, rt: Runtime, section: Section, from: number, to: number): Promise<void> {
+  const ids = await shownIds($, rt, section)
   await change($, rt, board => moveWithin(board, ids, from, to))
 }
 
+/** Moves a card one place among the cards of its own stretch: a done card among the done ones. */
 async function moveStep($: EngineInterface, rt: Runtime, cardId: string, delta: number): Promise<void> {
-  const ids = await shownIds($, rt)
+  const card = findCard((await read($, snapshot)).board, cardId)
+  if (card === undefined) return
+  const ids = await shownIds($, rt, sectionOf(card))
   const from = ids.indexOf(cardId)
   if (from < 0) return
   await change($, rt, board => moveWithin(board, ids, from, from + delta))
@@ -816,6 +903,11 @@ async function afterSwap($: EngineInterface, rt: Runtime): Promise<void> {
   await followHere($, rt).catch(() => undefined)
   await refreshStats($, rt)
   await bump($)
+  // The view started afresh too, so the pane is on the list, at its top: the card of the session
+  // the window is in now is brought into its window.
+  if ((await read($, view)).kind === 'list') {
+    await reveal($, cardOfSession((await read($, snapshot)).board, await $.session.id())?.id)
+  }
 }
 
 /**
@@ -848,7 +940,7 @@ async function pollOnce($: EngineInterface, rt: Runtime): Promise<void> {
     const stands = await signatureOf($, await rootOf($, rt))
     if (isBehind(held.seen, stands, rt.quietSeen)) await refresh($, rt)
     await followHere($, rt)
-    if ((await read($, view)).kind === 'card') await refreshLive($, rt)
+    if (await isPaneUp($)) await refreshLive($, rt)
     if ((await read($, backups)) === null) await refreshStats($, rt)
   } catch {
     // the next tick looks again
@@ -922,6 +1014,13 @@ function drawList(
     return [where, t.sessionCount(card.sessions.length), t.ago(ago(card.touchedAt, d.now))].filter(part => part !== '').join(' · ')
   }
 
+  // What is at work now stands out of the list by its colour: the card this window's session
+  // belongs to, and, in another colour, each card some other window has a session of open. A done
+  // card stays dim whichever window is on it: the list is read for what is still to do.
+  const elsewhere = cardsOpenElsewhere(d.board, d.live.map(one => one.sessionId), d.hereSessionId)
+  const isHere = (card: Card): boolean => card.status !== 'done' && card.id === d.hereCardId
+  const isElsewhere = (card: Card): boolean => card.status !== 'done' && !isHere(card) && elsewhere.includes(card.id)
+
   // One column of the row is the card's own bar, where the focus and the pointer show.
   const width = Math.max(10, room - 1)
   const row = (card: Card) => {
@@ -932,8 +1031,12 @@ function drawList(
         <Box flexDirection="column" width={width}>
           {card.status === 'done' ? (
             <Text dimColor>{title}</Text>
-          ) : card.id === d.hereCardId ? (
-            <Text color="claude" weight="bold">
+          ) : isHere(card) ? (
+            <Text color={HERE_COLOR} weight="bold">
+              {title}
+            </Text>
+          ) : isElsewhere(card) ? (
+            <Text color={ELSEWHERE_COLOR} weight="bold">
               {title}
             </Text>
           ) : (
@@ -945,9 +1048,30 @@ function drawList(
     )
   }
 
+  // A stretch of the list with its grip column: the cards under way, or those done. Each has
+  // an order of its own, so each has grips of its own.
+  const stretch = (cards: Card[], section: Section) => (
+    <Box flexDirection="row" gap={1}>
+      {d.hasClient && cards.length > 1 && (
+        <Client
+          key={section === 'done' ? 'drag-done' : 'drag'}
+          module="./drag.tsx"
+          props={{ count: cards.length, rowHeight: CARD_ROWS, group: section }}
+          width={2}
+          height={cards.length * CARD_ROWS}
+        />
+      )}
+      <Box flexDirection="column" flexGrow={1}>
+        {cards.map(row)}
+      </Box>
+    </Box>
+  )
+  const hasHere = active.some(isHere)
+  const hasElsewhere = active.some(isElsewhere)
+
   const footer = [
     d.stats === null || d.stats.count === 0 ? t.footerNoBackups : t.footerBackups(d.stats.count, formatBytes(d.stats.bytes)),
-    d.hasClient && active.length > 1 ? t.dragHint : '',
+    d.hasClient && (active.length > 1 || (d.isDoneShown && done.length > 1)) ? t.dragHint : '',
   ]
     .filter(part => part !== '')
     .join(' · ')
@@ -996,27 +1120,29 @@ function drawList(
         {active.length === 0 && (
           <Text dimColor>{!d.isRead ? t.loading : d.isAll || d.board.cards.length === 0 ? t.empty : t.emptyHere}</Text>
         )}
-        <Box flexDirection="row" gap={1}>
-          {d.hasClient && active.length > 1 && (
-            <Client
-              key="drag"
-              module="./drag.tsx"
-              props={{ count: active.length, rowHeight: CARD_ROWS }}
-              width={2}
-              height={active.length * CARD_ROWS}
-            />
-          )}
-          <Box flexDirection="column" flexGrow={1}>
-            {active.map(row)}
-          </Box>
-        </Box>
+        {stretch(active, 'active')}
         {done.length > 0 && (
           <Button key="done" plain dimColor onPress={() => guarded($, rt, async () => void (await update($, isDoneShown, on => !on)))}>
             {`${d.isDoneShown ? '[-]' : '[+]'} ${t.doneHeading} ${done.length}`}
           </Button>
         )}
-        {d.isDoneShown && done.map(row)}
+        {d.isDoneShown && stretch(done, 'done')}
       </Box>
+      {/* What the two colours say, once either is in the list. */}
+      {(hasHere || hasElsewhere) && (
+        <Box flexDirection="row" gap={2}>
+          {hasHere && (
+            <Text color={HERE_COLOR} weight="bold">
+              {t.legendHere}
+            </Text>
+          )}
+          {hasElsewhere && (
+            <Text color={ELSEWHERE_COLOR} weight="bold">
+              {t.legendElsewhere}
+            </Text>
+          )}
+        </Box>
+      )}
       <Text dimColor>{footer}</Text>
     </Box>
   )
@@ -1025,8 +1151,9 @@ function drawList(
 function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card: Card | undefined; isConfirmingDelete: boolean; isAll: boolean }) {
   const { Box, Button, Input, Text } = ui
   const t = rt.t
+  // Back to the list, with this card's row in its window: the person is where they came from.
   const back = (
-    <Button key="back" onPress={() => guarded($, rt, () => showList($, rt))}>
+    <Button key="back" onPress={() => guarded($, rt, () => showList($, rt, d.card?.id))}>
       {t.back}
     </Button>
   )
@@ -1055,18 +1182,25 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
   const noteWidth = Math.max(12, d.columns - 3)
   rt.noteWidth = noteWidth
   rt.isTerminal = d.isTerminal
-  // A note field at rest is as tall as its text: a field shows only its first rows once the keys
-  // have left it, so in one of a set height the end of a longer text could not be seen. The one
-  // with the keys is, on the terminal, a field of one line (see ONE_LINE), which grows by itself.
+  // Esc hands the keys back to the prompt and tells no one: a pane without the keys has no field
+  // typed in, whatever it had.
+  if (!d.hasKeys) rt.focused = null
+  // A note is drawn one of two ways. While it is typed in, it is a field: on the terminal one of
+  // one line (see ONE_LINE), which grows by itself. At rest the terminal draws its text, whole,
+  // as a button whose press makes it that field; any other surface draws a field of several rows
+  // either way, as tall as the text.
   const field = (name: NoteField, label: string, placeholder?: string) => {
     const key = draftKey(card.id, name)
     const value = rt.drafts.get(key) ?? card[name]
     const isTyped = d.hasKeys && rt.focused === key
+    const isText = d.isTerminal && !isTyped
     const look = noteLook(isTyped, d.isTerminal, value, noteWidth)
-    rt.drawn.set(key, look)
+    if (isText) rt.drawn.delete(key)
+    else rt.drawn.set(key, look)
     const isFilled = value !== ''
     rt.filled.set(key, isFilled)
     const canPutBack = !isFilled && rt.cleared !== null && rt.cleared.key === key
+    const hint = placeholder ?? t.emptyNote
     return (
       <Box flexDirection="column">
         {/* One button, in one place, for both: a press that emptied the field by mistake is
@@ -1088,39 +1222,47 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
             </Button>
           )}
         </Box>
-        {/* The Box of a set width is not for looks. Inside a Box that scrolls, a field of several
-            rows that has the keys and no such Box around it draws one row of its text, cut short,
-            and nothing of the rest: what is typed past the first row cannot be seen until the
-            keys leave the field (Claude Code 2.1.358). */}
-        <Box flexDirection="column" width={noteWidth}>
-          <Input
-            key={elementKey(card.id, name, rt.turns.get(key) ?? 0)}
-            {...(look === ONE_LINE ? {} : { rows: look })}
-            {...(placeholder === undefined ? {} : { placeholder })}
-            value={value}
-            submitLabel={d.isTerminal ? '' : t.save}
-            onInput={typedValue => typed($, rt, key, typedValue, value)}
-            onSubmit={typedValue =>
-              guarded($, rt, async () => {
-                // On the terminal the field typed in takes Enter as submit whatever stands
-                // before it: a backslash just typed there asks for a new line, not for a save.
-                const last = rt.lastInsert !== null && rt.lastInsert.key === key ? rt.lastInsert : null
-                const broken = d.isTerminal ? withNewLine(typedValue, last) : null
-                if (broken !== null) {
-                  typed($, rt, key, broken)
+        {isText ? (
+          // One column of the button is its own bar, where the focus and the pointer show.
+          <Button key={restKey(card.id, name)} label={label} plain onPress={() => guarded($, rt, () => editNote($, rt, card.id, name))}>
+            <Box flexDirection="column" width={noteWidth - 1}>
+              {isFilled ? <Text>{cleanNote(value)}</Text> : <Text dimColor>{hint}</Text>}
+            </Box>
+          </Button>
+        ) : (
+          // The Box of a set width is not for looks. Inside a Box that scrolls, a field of
+          // several rows that has the keys and no such Box around it draws one row of its text,
+          // cut short, and nothing of the rest (Claude Code 2.1.358).
+          <Box flexDirection="column" width={noteWidth}>
+            <Input
+              key={elementKey(card.id, name, rt.turns.get(key) ?? 0)}
+              {...(look === ONE_LINE ? {} : { rows: look })}
+              placeholder={hint}
+              value={value}
+              submitLabel={d.isTerminal ? '' : t.save}
+              onInput={typedValue => typed($, rt, key, typedValue, value)}
+              onSubmit={typedValue =>
+                guarded($, rt, async () => {
+                  // On the terminal the field typed in takes Enter as submit whatever stands
+                  // before it: a backslash just typed there asks for a new line, not for a save.
+                  const last = rt.lastInsert !== null && rt.lastInsert.key === key ? rt.lastInsert : null
+                  const broken = d.isTerminal ? withNewLine(typedValue, last) : null
+                  if (broken !== null) {
+                    typed($, rt, key, broken)
+                    await drawAnew($, rt, card.id, name)
+                    return
+                  }
+                  rt.lastInsert = null
+                  rt.drafts.set(key, typedValue)
+                  await saveDrafts($, rt, false)
+                  await say($, t.saved)
                   await drawAnew($, rt, card.id, name)
-                  return
-                }
-                rt.lastInsert = null
-                rt.drafts.set(key, typedValue)
-                await saveDrafts($, rt, false)
-                await say($, t.saved)
-                await drawAnew($, rt, card.id, name)
-              })
-            }
-          />
-        </Box>
-        {look !== ONE_LINE && wrappedRows(value, noteWidth) > NOTE_MAX_ROWS && <Text dimColor>{t.noteCut}</Text>}
+                })
+              }
+            />
+          </Box>
+        )}
+        {!isText && look !== ONE_LINE && wrappedRows(value, noteWidth) > NOTE_MAX_ROWS && <Text dimColor>{t.noteCut}</Text>}
       </Box>
     )
   }
@@ -1129,8 +1271,11 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
   const isLinkedHere = card.sessions.some(s => s.id === d.hereSessionId)
   // Up and Down move the card in the list this view was opened from, which is not on screen here.
   // So the stretch of that list around the card is drawn under them, the card marked in it: a
-  // press turns the list past the card, and the person sees where it went.
-  const wheel = wheelOf(visible(d.board, d.isAll ? null : rt.project).active, card.id, WHEEL_REACH)
+  // press turns the list past the card, and the person sees where it went. A done card moves
+  // among the done ones, which the list keeps in an order of their own.
+  const section = sectionOf(card)
+  const wheel = wheelOf(visible(d.board, d.isAll ? null : rt.project)[section], card.id, WHEEL_REACH)
+  const scopeName = d.isAll ? t.scopeAll : t.scopeHere(baseName(rt.project))
   // what is under the title scrolls, and its Box keeps three cells at the right for the scrollbar
   const wide = Math.max(12, d.columns - 2 - 3)
   const digits = wheel === null ? 1 : String(wheel.of).length
@@ -1150,13 +1295,15 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
       <Box flexDirection="column">
         {isHere ? (
           <Text maxLines={2}>
-            <Text color="claude" inverse>{` ${t.here} `}</Text>
-            <Text color="claude" weight="bold">{` ${name}`}</Text>
+            <Text color={HERE_COLOR} inverse>{` ${t.here} `}</Text>
+            <Text color={HERE_COLOR} weight="bold">{` ${name}`}</Text>
           </Text>
         ) : isElsewhere ? (
           <Text maxLines={2}>
-            {name}
-            <Text color="warning">{`  ${t.openElsewhere}`}</Text>
+            <Text color={ELSEWHERE_COLOR} weight="bold">
+              {name}
+            </Text>
+            <Text color={ELSEWHERE_COLOR}>{`  ${t.openElsewhere}`}</Text>
           </Text>
         ) : (
           <Text maxLines={2}>{name}</Text>
@@ -1234,7 +1381,7 @@ function drawCard($: EngineInterface, rt: Runtime, ui: Table, d: Drawn & { card:
         <Box flexDirection="column">
           {wheel !== null && (
             <Box flexDirection="column" marginTop={1}>
-              <Text>{fit(t.order(d.isAll ? t.scopeAll : t.scopeHere(baseName(rt.project)), wheel.of), wide)}</Text>
+              <Text>{fit(t.order(section === 'done' ? `${scopeName} · ${t.doneHeading}` : scopeName, wheel.of), wide)}</Text>
               {/* Both stay where they are, over the rows, which come and go: at an end of the list
                   the one with nowhere to go is dimmed and does nothing, and the other has not moved
                   under the pointer of a person pressing again and again. */}
@@ -1354,8 +1501,11 @@ export const register: Register = (on, rawOptions) => {
           void refreshStats($, rt)
           const opened = await $.ui.open({ id: PANE, title: t.paneTitle, focus: true, columns: 48, rows: 16 })
           await bump($)
-          if (opened.isPlaced) return {}
           const held = await read($, snapshot)
+          if (opened.isPlaced) {
+            await reveal($, cardOfSession(held.board, await $.session.id())?.id)
+            return {}
+          }
           return { text: boardText(t, held.board, await $.clock.now()), isTextDisplayOnly: true as const }
         }
         case 'add':
@@ -1396,12 +1546,13 @@ export const register: Register = (on, rawOptions) => {
     return moved
   }).catch(($, e, next) => next(e))
 
-  // The grip column posts the row it moved and where to.
+  // A grip column posts the row it moved and where to: the one beside the cards under way, or the one beside those done.
   on('ui.message', async ($, e, next) => {
     const data = e.data as { kind?: unknown; from?: unknown; to?: unknown } | null
-    if (e.element === 'drag' && data !== null && typeof data === 'object' && data.kind === 'move') {
+    const section: Section | null = e.element === 'drag' ? 'active' : e.element === 'drag-done' ? 'done' : null
+    if (section !== null && data !== null && typeof data === 'object' && data.kind === 'move') {
       const { from, to } = data
-      if (typeof from === 'number' && typeof to === 'number') await guarded($, rt, () => moveShown($, rt, from, to))
+      if (typeof from === 'number' && typeof to === 'number') await guarded($, rt, () => moveShown($, rt, section, from, to))
     }
     return next(e)
   })

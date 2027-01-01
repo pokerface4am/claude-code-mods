@@ -11,6 +11,13 @@ const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/
 // ---------------------------------------------------------------- the file
 
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
+
+/**
+ * A note with one kind of line break. A paste into a field can bring the terminal's own (`\r`, or
+ * `\r\n`), which a drawing does not break a line at as it does at `\n`: the same text then reads
+ * one way in a field and another beside it.
+ */
+export const cleanNote = (note: string): string => note.replace(/\r\n?/g, '\n')
 const time = (v: unknown, otherwise: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : otherwise)
 
 const SESSION_KEYS = ['id', 'project', 'transcriptPath', 'linkedAt', 'name']
@@ -50,9 +57,9 @@ function cardOf(raw: unknown): Card | null {
     id: r.id,
     title: r.title,
     status,
-    purpose: text(r.purpose),
-    progress: text(r.progress),
-    next: text(r.next),
+    purpose: cleanNote(text(r.purpose)),
+    progress: cleanNote(text(r.progress)),
+    next: cleanNote(text(r.next)),
     project: text(r.project),
     createdAt,
     touchedAt: time(r.touchedAt, createdAt),
@@ -400,6 +407,20 @@ export function projectsOf(card: Card): string[] {
   return out.length > 0 || card.project === '' ? out : [card.project]
 }
 
+/**
+ * The cards some other window is at work on now: those with a session that is open and is not
+ * this window's own. `openIds` are the sessions the engine's register says are open.
+ */
+export function cardsOpenElsewhere(board: Board, openIds: readonly string[], hereSessionId: string): string[] {
+  return board.cards.filter(card => card.sessions.some(s => s.id !== hereSessionId && openIds.includes(s.id))).map(card => card.id)
+}
+
+/** Whether two readings of the engine's register name the same sessions as open. */
+export function isSameLive(a: readonly LiveSession[], b: readonly LiveSession[]): boolean {
+  const ids = (list: readonly LiveSession[]): string => list.map(one => one.sessionId).sort().join('\n')
+  return ids(a) === ids(b)
+}
+
 /** Text typed in a card's fields and not saved yet, as `[cardId:field, text]`. */
 export type Draft = readonly [key: string, value: string]
 
@@ -421,7 +442,7 @@ export function applyDrafts(board: Board, drafts: readonly Draft[], now: number)
   for (const [key, value] of drafts) {
     const field = noteFieldOf(key)
     if (field === null) continue
-    out = patchCard(out, key.slice(0, key.lastIndexOf(':')), { [field]: value }, now)
+    out = patchCard(out, key.slice(0, key.lastIndexOf(':')), { [field]: cleanNote(value) }, now)
   }
   return out
 }
@@ -436,6 +457,11 @@ export function visible(board: Board, project: string | null): { active: Card[];
   const shown = project === null ? board.cards : board.cards.filter(c => isInProject(c, project))
   return { active: shown.filter(c => c.status !== 'done'), done: shown.filter(c => c.status === 'done') }
 }
+
+/** The two stretches of a list: the cards under way or waiting, and those done. Each has an order of its own to change. */
+export type Section = 'active' | 'done'
+
+export const sectionOf = (card: Card): Section => (card.status === 'done' ? 'done' : 'active')
 
 /**
  * Moves the card at `from` of the shown list to `to`, in the whole board's one order. Only that
@@ -511,7 +537,7 @@ export function isBehind(seen: string, stands: string, quietSeen: string): boole
 export function firstLine(s: string): string {
   return (
     s
-      .split(/\r?\n/)
+      .split(/\r\n?|\n/)
       .map(line => line.trim())
       .find(line => line !== '') ?? ''
   )
@@ -539,7 +565,7 @@ export function cellWidth(s: string): number {
 export function wrappedRows(s: string, width: number): number {
   const room = Math.max(2, width)
   let rows = 0
-  for (const line of s.split('\n')) {
+  for (const line of s.split(/\r\n?|\n/)) {
     let used = 0
     rows += 1
     for (const ch of line) {
@@ -589,6 +615,14 @@ export function withNewLine(value: string, last: { at: number; char: string } | 
  */
 export function elementKey(cardId: string, field: 'title' | NoteField, turn: number): string {
   return turn > 0 ? `${field}:${cardId}~${turn}` : `${field}:${cardId}`
+}
+
+/**
+ * The key a card's note is drawn under while nobody types in it: on the terminal it is then no
+ * field but its text, whole, with a press on it as the way in (`show:progress:<card>`).
+ */
+export function restKey(cardId: string, field: NoteField): string {
+  return `show:${field}:${cardId}`
 }
 
 /** The draft a pane element's key names when it is a card's note field, whichever drawing of it; else null. */

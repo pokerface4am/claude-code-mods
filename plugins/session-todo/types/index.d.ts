@@ -75,7 +75,7 @@ declare module 'claude-code' {
       /** Bumped when the session this process runs changes, so the drawings read its id again. */
       tick: number
       backups: BackupStats | null
-      /** The sessions open on this machine now, as last read while a card was shown. */
+      /** The sessions open on this machine now, as last read while the pane was up. */
       live: LiveSession[]
       /** One line the pane shows under its header: what the last action came to. */
       notice: string | null

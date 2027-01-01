@@ -6,7 +6,9 @@ import {
   ancestorsOf,
   applyDrafts,
   cardOfSession,
+  cardsOpenElsewhere,
   cellWidth,
+  cleanNote,
   configDirOf,
   cwdsIn,
   draftKey,
@@ -19,6 +21,7 @@ import {
   fitStart,
   insertedAt,
   isBehind,
+  isSameLive,
   linkSession,
   moveWithin,
   nameIn,
@@ -35,8 +38,10 @@ import {
   projectsOf,
   relocateSession,
   removeCard,
+  restKey,
   resumeCommand,
   samePath,
+  sectionOf,
   serialize,
   sessionForNewCard,
   setSessionNames,
@@ -408,6 +413,49 @@ describe('session-todo core', () => {
     expect(zh.ago(ago(0, 3 * 60 * M))).toBe('3小时前')
     expect(zh.ago(ago(0, 49 * 60 * M))).toBe('2天前')
     expect(messages('en').ago(ago(0, 49 * 60 * M))).toBe('2d ago')
+  })
+
+  test('the cards another window is at work on: those with a session open that is not this window\'s', () => {
+    let b = board()
+    b = linkSession(b, 'a', session('s1'), 5)
+    b = linkSession(b, 'c', session('s2'), 5)
+    b = linkSession(b, 'c', session('s3'), 5)
+    expect(cardsOpenElsewhere(b, ['s1', 's3', 'unlinked'], 's1')).toEqual(['c'])
+    expect(cardsOpenElsewhere(b, ['s1'], 's1')).toEqual([])
+    // this window is on none of them: the card another window is on is one of those
+    expect(cardsOpenElsewhere(b, ['s1'], 'elsewhere')).toEqual(['a'])
+    // two readings of the register say the same when they name the same sessions, in any order
+    const live = (sessionId: string) => ({ sessionId, name: null, cwd: '' })
+    expect(isSameLive([live('a'), live('b')], [live('b'), live('a')])).toBe(true)
+    expect(isSameLive([live('a')], [live('a'), live('b')])).toBe(false)
+    expect(isSameLive([], [])).toBe(true)
+  })
+
+  test('a note is kept with one kind of line break, whatever a paste brought', () => {
+    expect(cleanNote('a\r\rb\r\nc\nd')).toBe('a\n\nb\nc\nd')
+    // read from a board written before
+    const old = parseBoard(JSON.stringify({ cards: [{ id: 'x', title: 'X', next: '一\r\r二', progress: 'p\r\nq', purpose: 'u\rv' }] }))
+    expect([old.cards[0]!.next, old.cards[0]!.progress, old.cards[0]!.purpose]).toEqual(['一\n\n二', 'p\nq', 'u\nv'])
+    // and saved so
+    const saved = applyDrafts(board(), [[draftKey('a', 'next'), '一\r二']], 30)
+    expect(saved.cards.find(c => c.id === 'a')!.next).toBe('一\n二')
+    // the line above the prompt takes the first line, and a count of rows takes each break
+    expect(firstLine('一\r二')).toBe('一')
+    expect(wrappedRows('一\r\r二', 10)).toBe(3)
+  })
+
+  test('a note at rest is drawn under a key of its own, which names no field; a card is in one of two stretches', () => {
+    expect(restKey('c1', 'next')).toBe('show:next:c1')
+    expect(noteOfElement(restKey('c1', 'next'))).toBe(null)
+    const b = board()
+    expect(b.cards.map(sectionOf).join(' ')).toBe('active active active done')
+    // each stretch has an order of its own: a done card moves among the done ones
+    let two = patchCard(b, 'b', { status: 'done' }, 30)
+    const done = visible(two, null).done.map(c => c.id)
+    expect(done).toEqual(['b', 'd'])
+    two = moveWithin(two, done, 0, 1)
+    expect(ids(two)).toBe('acdb')
+    expect(visible(two, null).active.map(c => c.id)).toEqual(['a', 'c'])
   })
 
   test('/todo arguments', () => {

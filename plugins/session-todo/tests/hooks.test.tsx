@@ -32,8 +32,9 @@ type World = {
   opened: { id: string; focus?: true }[]
   /** The elements the mod sent the ring to, by key. */
   rings: string[]
-  /** Whether the board's pane is open now, as the engine records it. */
+  /** Whether the board's pane is open now, as the engine records it, and whether it holds the keyboard. */
   isUp: boolean
+  hasKeys: boolean
   closes: number
   /** Whether the engine has a /cd command, and the folders it was asked to move the window to. */
   hasCd: boolean
@@ -69,6 +70,7 @@ function world(on: On): World {
     opened: [],
     rings: [],
     isUp: false,
+    hasKeys: false,
     closes: 0,
     hasCd: false,
     cds: [],
@@ -123,15 +125,17 @@ function world(on: On): World {
   on('ui.open', ($, e) => {
     w.opened.push(e)
     w.isUp = w.isPaneDrawn
+    if (e.focus === true) w.hasKeys = w.isPaneDrawn
     return { value: w.isPaneDrawn ? { isPlaced: true as const } : { isPlaced: false as const, reason: 'no-surface' } }
   })
   on('ui.close', () => {
     w.isUp = false
+    w.hasKeys = false
     w.closes += 1
     return { value: undefined }
   })
   on('ui.panes', () => ({
-    value: w.isUp ? [{ id: 'session-todo', title: '备忘录', isShown: true, isFocused: false, isPlaced: true }] : [],
+    value: w.isUp ? [{ id: 'session-todo', title: '备忘录', isShown: true, isFocused: w.hasKeys, isPlaced: true }] : [],
   }))
   on('ui.copy', ($, e) => (w.copies.push(e.text), { value: { isCopied: true as const } }))
 
@@ -207,6 +211,19 @@ function cleanUp(w: World, id: string): void {
 async function fieldKey(ui: { findAll: (query: { type: string }) => Promise<{ key?: unknown }[]> }, name: string, id: string): Promise<string> {
   const keys = (await ui.findAll({ type: 'Input' })).map(input => String(input.key))
   return keys.find(key => key === `${name}:${id}` || key.startsWith(`${name}:${id}~`)) ?? ''
+}
+
+/**
+ * Presses a note's text, which makes it the field to type in, and answers that field's key. At
+ * rest the terminal draws a note as its text, whole, and no field.
+ */
+async function into(
+  ui: { press: (target: { key: string }) => Promise<unknown>; findAll: (query: { type: string }) => Promise<{ key?: unknown }[]> },
+  name: string,
+  id: string,
+): Promise<string> {
+  await ui.press({ key: `show:${name}:${id}` })
+  return fieldKey(ui, name, id)
 }
 
 const boardOf = (w: World): Board => parseBoard(w.get(BOARD)!.text)
@@ -313,11 +330,11 @@ describe('session-todo hooks', () => {
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: `card:${id}` })
 
-    await ui.input({ key: `next:${id}`, text: '先写提纲\n再补例子' })
+    await ui.input({ key: await into(ui, 'next', id), text: '先写提纲\n再补例子' })
     expect(boardOf(w).cards[0]!.next).toBe('先写提纲\n再补例子')
 
     // typed and left there: two seconds later the file has it
-    await ui.input({ key: `progress:${id}`, text: '初稿写完了', kind: 'change' })
+    await ui.input({ key: await into(ui, 'progress', id), text: '初稿写完了', kind: 'change' })
     expect(boardOf(w).cards[0]!.progress).toBe('')
     await w.clock.advance(2000)
     expect(boardOf(w).cards[0]!.progress).toBe('初稿写完了')
@@ -337,7 +354,8 @@ describe('session-todo hooks', () => {
 
     // the line above the prompt names the topic and its next step
     const band = await $.ui.mount(BAND)
-    expect((await band.find({ key: 'open' }))?.text).toBe('▸ 新标题')
+    // (the pane is up: a press on a note had it take the keyboard)
+    expect((await band.find({ key: 'open' }))?.text).toContain('▾ 新标题')
     expect((await band.find({ type: 'Text', text: /下一步/ }))?.text).toBe('  下一步: 先写提纲')
     await band.unmount()
   })
@@ -350,8 +368,13 @@ describe('session-todo hooks', () => {
     expect(boardOf(w).cards[0]!.purpose).toBe('')
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: `card:${id}` })
-    // the fields come as a card is read: what it is, what for, where it stands, what next
-    expect((await ui.findAll({ type: 'Input' })).map(found => found.key)).toEqual([`title:${id}`, `purpose:${id}`, `progress:${id}`, `next:${id}`])
+    // the notes come as a card is read: what it is, what for, where it stands, what next
+    expect((await ui.findAll({ type: 'Input' })).map(found => found.key)).toEqual([`title:${id}`])
+    const notes = (await ui.findAll({ type: 'Button' })).map(found => String(found.key)).filter(key => key.startsWith('show:'))
+    expect(notes).toEqual([`show:purpose:${id}`, `show:progress:${id}`, `show:next:${id}`])
+    // an empty one says what it is for, and a press on that makes it the field
+    expect((await ui.find({ key: `show:purpose:${id}` }))?.text).toBe('这张卡片是为了什么')
+    expect(await into(ui, 'purpose', id)).toBe(`purpose:${id}`)
     expect((await ui.find({ key: `purpose:${id}` }))?.props.value).toBe('')
 
     await ui.input({ key: `purpose:${id}`, text: '给下个月的分享准备材料' })
@@ -364,63 +387,80 @@ describe('session-todo hooks', () => {
     await ui.unmount()
   })
 
-  test('a note field at rest is as tall as its text; typed in, it is the terminal\'s field of one line; a Box of a set width holds it', ZH, async ($, on) => {
+  test('a note at rest is its text, whole; a press on it makes it the terminal\'s field of one line; elsewhere it is a field of several rows', ZH, async ($, on) => {
     const w = world(on)
     await start($, w)
     await todo($, 'add 主题')
     const id = boardOf(w).cards[0]!.id
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: `card:${id}` })
-    const props = async (name: string) => (await ui.find({ key: `${name}:${id}` }))?.props ?? {}
+    const shown = async (name: string) => await ui.find({ key: `show:${name}:${id}` })
+    const props = async (name: string) => (await ui.find({ key: await fieldKey(ui, name, id) }))?.props ?? {}
     // The ring moves as it does on a click or a Tab: the event names the element taking it. (The
     // kit raises `ui.focus` with the call's own arguments, which name it `key`.)
     const ring = (key: string) => $.ui.focus({ requestId: 'session-todo', key, element: key } as never)
-    const rows = async (name: string): Promise<unknown> => (await props(name)).rows
-    // empty and at rest: two rows, a place to click
-    expect([await rows('purpose'), await rows('progress'), await rows('next')]).toEqual([2, 2, 2])
 
-    // The pane is 44 cells across, 41 of them a field's. Thirty characters of two cells each:
-    const long = '这是一段用来测试换行的文字它要足够长才能占满好几行所以多写些'
-    await ui.input({ key: `progress:${id}`, text: long, kind: 'change' })
-    // Typed in, it is a field of one line: no rows are set, it wraps and grows by itself, and
-    // beside it the terminal draws one mark for Enter and no word (not the long hint of a field
-    // of several rows, which takes half the width).
+    // empty and at rest: no field, a line to press
+    expect((await shown('progress'))?.text).toBe('（空着，点这里写）')
+    expect(await fieldKey(ui, 'progress', id)).toBe('')
+
+    // A press on it. The pane did not hold the keyboard: it takes it first, since a press reaches
+    // a button in a pane without the keys and the ring can be sent only within one that has them.
+    expect(w.hasKeys).toBe(false)
+    await ui.press({ key: `show:progress:${id}` })
+    expect(w.opened.at(-1)).toMatchObject({ id: 'session-todo', focus: true })
+    expect(w.rings.at(-1)).toBe(`progress:${id}`)
+    // Now it is a field of one line: no rows are set, it wraps and grows by itself, and beside it
+    // the terminal draws one mark for Enter and no word (not the long hint of a field of several
+    // rows, which takes half the width).
+    expect(await shown('progress')).toBeUndefined()
     expect('rows' in (await props('progress'))).toBe(false)
     expect((await props('progress')).submitLabel).toBe('')
+    // The pane is 44 cells across, 41 of them a field's, in a Box of that width.
+    const holders = (await ui.findAll({ type: 'Box' })).filter(box => box.props?.width === 41 && (box.children?.[0] as { type?: unknown } | undefined)?.type === 'Input')
+    expect(holders).toHaveLength(1)
+    const long = '这是一段用来测试换行的文字它要足够长才能占满好几行所以多写些'
+    await ui.input({ key: `progress:${id}`, text: long, kind: 'change' })
     expect((await props('progress')).value).toBe(long)
 
-    // the keys go to another field: at rest the text reads twenty to a row, two rows, all of it shown
-    await ring(`next:${id}`)
-    expect(await rows('progress')).toBe(2)
-    expect('rows' in (await props('next'))).toBe(false)
-    await ui.input({ key: `next:${id}`, text: `${long}${long}`, kind: 'change' })
+    // A press on another note, in a pane that holds the keyboard: nothing more is asked of the
+    // pane, and the note left is its text again.
+    const opens = w.opened.length
+    await ui.press({ key: `show:next:${id}` })
+    expect(w.opened).toHaveLength(opens)
+    expect((await shown('progress'))?.text).toBe(long)
+    expect(await fieldKey(ui, 'progress', id)).toBe('')
+
+    // However long a note is, and however its lines were broken, at rest all of it is drawn: the
+    // terminal wraps the text itself, and no count of rows made here can come out short. A paste
+    // brings the terminal's own line breaks, which are kept as one kind.
+    const pasted = `第一段 with some words\r\r第二段\r\n第三段${'很长'.repeat(400)}结尾`
+    const kept = `第一段 with some words\n\n第二段\n第三段${'很长'.repeat(400)}结尾`
+    await ui.input({ key: `next:${id}`, text: pasted, kind: 'change' })
     await ring('back')
-    expect([await rows('progress'), await rows('next')]).toEqual([2, 3])
-
-    // Inside a Box that scrolls, a field of several rows shows what is typed past its first row
-    // only when a Box of a set width holds it.
-    const holders = (await ui.findAll({ type: 'Box' })).filter(box => box.props?.width === 41 && (box.children?.[0] as { type?: unknown } | undefined)?.type === 'Input')
-    expect(holders).toHaveLength(3)
-
-    // a text of more rows than a field at rest is ever drawn with says so under the field
+    expect((await shown('next'))?.text).toBe(kept)
     expect(await ui.find({ type: 'Text', text: /内容比这里放得下的多/ })).toBeUndefined()
-    await ui.input({ key: `next:${id}`, text: Array.from({ length: 30 }, (_, k) => `第 ${k} 行`).join('\n'), kind: 'change' })
-    await ring('back')
-    expect(await rows('next')).toBe(24)
-    expect(await ui.find({ type: 'Text', text: /内容比这里放得下的多/ })).toBeDefined()
+    await w.clock.advance(2000)
+    expect(boardOf(w).cards[0]!.next).toBe(kept)
 
-    // Esc hands the keys back to the prompt and the ring stays on the field: it is at rest all the same
-    await ui.input({ key: `progress:${id}`, text: long, kind: 'change' })
+    // Esc hands the keys back to the prompt and the ring stays where it was: the note is at rest all the same
+    await ui.press({ key: `show:progress:${id}` })
     expect('rows' in (await props('progress'))).toBe(false)
     await ui.unmount()
     const idle = await $.ui.mount({ ...PANE, props: { ...PANE.props, isFocused: false } })
-    expect((await idle.find({ key: `progress:${id}` }))?.props.rows).toBe(2)
+    expect((await idle.find({ key: `show:progress:${id}` }))?.text).toBe(long)
+    expect(await fieldKey(idle, 'progress', id)).toBe('')
     await idle.unmount()
+    // and with the keys given back to the pane, it is still at rest until it is pressed
+    const back = await $.ui.mount(PANE)
+    expect(await fieldKey(back, 'progress', id)).toBe('')
+    await back.unmount()
 
-    // another surface draws a field of its own: several rows, one to go on in, and its word for Enter
+    // another surface draws a field of its own either way: several rows, as tall as the text, and its word for Enter
     const desktop = await $.ui.mount({ ...PANE, surface: 'desktop' })
-    expect((await desktop.find({ key: `progress:${id}` }))?.props.rows).toBe(3)
+    expect((await desktop.find({ key: `progress:${id}` }))?.props.rows).toBe(2)
     expect((await desktop.find({ key: `progress:${id}` }))?.props.submitLabel).toBe('保存')
+    expect(await desktop.find({ key: `show:progress:${id}` })).toBeUndefined()
     await desktop.unmount()
   })
 
@@ -431,6 +471,7 @@ describe('session-todo hooks', () => {
     const id = boardOf(w).cards[0]!.id
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: `card:${id}` })
+    await into(ui, 'progress', id)
     const key = () => fieldKey(ui, 'progress', id)
     const value = async (): Promise<unknown> => (await ui.find({ key: await key() }))?.props.value
 
@@ -473,6 +514,7 @@ describe('session-todo hooks', () => {
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: `card:${id}` })
     const field = async (name: string) => await ui.find({ key: await fieldKey(ui, name, id) })
+    await into(ui, 'next', id)
 
     // Written, left, come back to: the field is drawn holding that text. The engine empties a
     // field as it submits it, and a hook that draws the text it drew before does not fill it
@@ -521,11 +563,12 @@ describe('session-todo hooks', () => {
     // not left out: a button that came with the first character typed would take the ring.)
     expect((await ui.find({ key: button }))?.props.dimColor).toBe(true)
     await ui.press({ key: button })
-    expect(await fieldKey(ui, 'next', id)).toBe(`next:${id}`)
+    expect(await ui.find({ key: `show:next:${id}` })).toBeDefined()
+    expect(await fieldKey(ui, 'next', id)).toBe('')
     expect(await ui.find({ type: 'Text', text: /已清空/ })).toBeUndefined()
 
     // typed in, the button is there, before anything is saved
-    await ui.input({ key: `next:${id}`, text: '很长的一段话', kind: 'change' })
+    await ui.input({ key: await into(ui, 'next', id), text: '很长的一段话', kind: 'change' })
     expect(await label()).toContain('清空')
     expect((await label()).includes('撤销')).toBe(false)
     expect((await ui.find({ key: button }))?.props.dimColor).not.toBe(true)
@@ -561,8 +604,9 @@ describe('session-todo hooks', () => {
     expect((await ui.find({ key: button }))?.props.dimColor).toBe(true)
     expect(boardOf(w).cards[0]!.next).toBe('')
 
-    // what a card is for says so in its empty field, not in a name too long to leave room for the button
-    expect((await ui.find({ key: await fieldKey(ui, 'purpose', id) }))?.props.placeholder).toBe('这张卡片是为了什么')
+    // what a card is for says so in its empty note, not in a name too long to leave room for the button
+    expect((await ui.find({ key: `show:purpose:${id}` }))?.text).toBe('这张卡片是为了什么')
+    expect((await ui.find({ key: await into(ui, 'purpose', id) }))?.props.placeholder).toBe('这张卡片是为了什么')
     await ui.unmount()
   })
 
@@ -631,7 +675,7 @@ describe('session-todo hooks', () => {
     await ui.unmount()
   })
 
-  test('a press on the line above the prompt opens the pane on the card, and a second press closes it', ZH, async ($, on) => {
+  test('a press on the line above the prompt opens the pane on the list, this session\'s card in its window, and a second press closes it', ZH, async ($, on) => {
     const w = world(on)
     await start($, w)
     await todo($, 'add 主题')
@@ -651,8 +695,13 @@ describe('session-todo hooks', () => {
     expect(open?.text).toContain('下一步：还没写')
     expect(JSON.stringify(open?.children)).toContain('"width":48')
     expect(JSON.stringify(closed?.children)).toContain('"width":48')
+    // The list, not the card: the line above the prompt already says what the card says, and the
+    // list is where a person sees what else there is. (The card's row is brought into its window
+    // with `$.ui.scroll`, which the kit gives a mod no answer to: that is checked on a terminal.)
     const ui = await $.ui.mount(PANE)
-    expect(await ui.find({ key: `next:${id}` })).toBeDefined()
+    expect(await ui.find({ key: 'new' })).toBeDefined()
+    expect(await ui.find({ key: `card:${id}` })).toBeDefined()
+    expect(await ui.find({ key: `show:next:${id}` })).toBeUndefined()
     await ui.unmount()
 
     await band.press({ key: 'open' })
@@ -899,10 +948,6 @@ describe('session-todo hooks', () => {
     const ui = await $.ui.mount(PANE)
     await ui.press({ key: `card:${id}` })
 
-    // nothing to link while the session has sent nothing
-    await ui.press({ key: 'link' })
-    expect(boardOf(w).cards[0]!.sessions).toHaveLength(0)
-
     become(w, 's3')
     await ui.press({ key: 'link' })
     expect(boardOf(w).cards[0]!.sessions.map(s => s.id)).toEqual(['s3'])
@@ -1084,6 +1129,161 @@ describe('session-todo hooks', () => {
     await $.session.load({ id: 's2' })
     // no wait for the poll: the swap itself reads the file
     expect((await ui.find({ key: 'card:theirs' }))?.text).toContain('切换前别处加的')
+    await ui.unmount()
+  })
+
+  test('the list sets apart what is at work now: this window\'s card, and in another colour the cards open in other windows', ZH, async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    // four topics, each worked on in a session of its own
+    await todo($, 'add 这个窗口的')
+    for (const [id, title] of [['s2', '别的窗口的'], ['s3', '没人开着的'], ['s4', '做完了的']] as const) {
+      become(w, id)
+      await todo($, `add ${title}`)
+    }
+    const [done, idle, other, mine] = boardOf(w).cards.map(card => card.id)
+    become(w, 's1')
+    // the engine's register: this window has s1 open, others have s2 and s4
+    const open = (pid: number, sessionId: string) => w.put(`${HOME}/sessions/${pid}.json`, JSON.stringify({ pid, sessionId, cwd: '/work/a' }))
+    open(100, 's1')
+    open(200, 's2')
+    open(400, 's4')
+    await todo($, '')
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: `card:${done}` })
+    await ui.press({ key: 'status:done' })
+    await ui.press({ key: 'back' })
+    await ui.press({ key: 'done' })
+
+    // how a card's title is drawn in the list
+    const look = async (id: string): Promise<string> => {
+      const row = await ui.find({ key: `card:${id}` })
+      const box = row?.children?.[0] as { children?: { props?: { color?: unknown; dimColor?: unknown } }[] } | undefined
+      const title = box?.children?.[0]?.props ?? {}
+      return typeof title.color === 'string' ? title.color : title.dimColor === true ? 'dim' : 'plain'
+    }
+    const legend = async (): Promise<string[]> => (await ui.findAll({ type: 'Text', text: /^■/ })).map(found => found.text)
+    expect(await look(mine!)).toBe('claude')
+    expect(await look(other!)).toBe('success')
+    expect(await look(idle!)).toBe('plain')
+    // a done card stays dim whichever window is on it: the list is read for what is still to do
+    expect(await look(done!)).toBe('dim')
+    expect(await legend()).toEqual(['■ 这个窗口', '■ 别的窗口开着'])
+
+    // the list keeps up by itself: that window closes, and another opens the third topic's session
+    w.drop(`${HOME}/sessions/200.json`)
+    open(300, 's3')
+    await w.clock.advance(5000)
+    expect(await look(other!)).toBe('plain')
+    expect(await look(idle!)).toBe('success')
+    w.drop(`${HOME}/sessions/300.json`)
+    await w.clock.advance(5000)
+    expect(await look(idle!)).toBe('plain')
+    expect(await legend()).toEqual(['■ 这个窗口'])
+
+    // in a card, a session another window has open is drawn in the list's colour for it
+    open(200, 's2')
+    await ui.press({ key: `card:${other}` })
+    const marked = (await ui.findAll({ type: 'Text' })).find(found => found.text.includes('别处开着'))
+    expect(JSON.stringify(marked?.children)).toContain('"color":"success"')
+    await ui.unmount()
+  })
+
+  test('done cards keep an order of their own: their grips move them among themselves, and so do Up and Down from a done card', ZH, async ($, on) => {
+    const w = world(on)
+    become(w, 's0', '/work/a', 0)
+    await start($, w)
+    for (const title of ['活2', '活1', 'Z', 'Y', 'X']) await todo($, `add ${title}`)
+    const ui = await $.ui.mount(PANE)
+    for (const card of boardOf(w).cards.slice(0, 3)) {
+      await ui.press({ key: `card:${card.id}` })
+      await ui.press({ key: 'status:done' })
+      await ui.press({ key: 'back' })
+    }
+    expect(titles(w)).toBe('X,Y,Z,活1,活2')
+    // folded away, the done cards have no grips; shown, they have a column of their own
+    expect(await ui.find({ key: 'drag-done' })).toBeUndefined()
+    await ui.press({ key: 'done' })
+    expect(await ui.find({ key: 'drag-done' })).toBeDefined()
+
+    // X to the end of the done cards: the cards under way are as they were
+    await ui.pointer({ type: 'down', x: 0, y: 0, button: 'left', in: 'drag-done' })
+    await ui.pointer({ type: 'move', x: 0, y: 5, button: 'left', in: 'drag-done' })
+    await ui.pointer({ type: 'up', x: 0, y: 5, button: 'left', in: 'drag-done' })
+    expect(titles(w)).toBe('Y,Z,X,活1,活2')
+    // and the grips of the cards under way move those alone
+    await ui.pointer({ type: 'down', x: 0, y: 0, button: 'left', in: 'drag' })
+    await ui.pointer({ type: 'move', x: 0, y: 3, button: 'left', in: 'drag' })
+    await ui.pointer({ type: 'up', x: 0, y: 3, button: 'left', in: 'drag' })
+    expect(titles(w)).toBe('Y,Z,X,活2,活1')
+
+    // from a done card, the stretch drawn around it is of the done cards, and Up moves it among them
+    const x = boardOf(w).cards.find(card => card.title === 'X')!.id
+    await ui.press({ key: `card:${x}` })
+    const wheel = async () => {
+      const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
+      const from = texts.findIndex(text => text.startsWith('顺序（'))
+      return texts.slice(from, from + 4)
+    }
+    expect(await wheel()).toEqual(['顺序（全部项目 · 已完成，共 3 张）', '   1  Y', '   2  Z', ' ▸ 3  X '])
+    await ui.press({ key: 'up' })
+    expect(titles(w)).toBe('Y,X,Z,活2,活1')
+    expect(await wheel()).toEqual(['顺序（全部项目 · 已完成，共 3 张）', '   1  Y', ' ▸ 2  X ', '   3  Z'])
+    await ui.press({ key: 'down' })
+    await ui.press({ key: 'down' })
+    expect(titles(w)).toBe('Y,Z,X,活2,活1')
+    await ui.unmount()
+  })
+
+  test('a session nothing was sent in yet is linked at a press, under the name /rename gave it; a new card still does not take it', ZH, async ($, on) => {
+    const w = world(on)
+    become(w, 's0', '/work/a', 0)
+    await start($, w)
+    // a window opened to note a topic down: the card does not take the empty session by itself
+    await todo($, 'add 主题')
+    const id = boardOf(w).cards[0]!.id
+    expect(boardOf(w).cards[0]!.sessions).toHaveLength(0)
+
+    // The person names the new session with /rename: the engine writes its transcript then, a
+    // title and no conversation. A press on "link this session" takes it as it is.
+    w.put(transcriptOf('/work/a', 's0'), ['{"type":"custom-title","customTitle":"新开的"}', '{"type":"agent-name","agentName":"新开的"}'].join('\n'))
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: `card:${id}` })
+    await ui.press({ key: 'link' })
+    expect(boardOf(w).cards[0]!.sessions).toHaveLength(1)
+    expect(boardOf(w).cards[0]!.sessions[0]).toMatchObject({ id: 's0', name: '新开的', project: '/work/a' })
+    expect(w.get(`${ROOT}/sessions/s0.jsonl`)).toBeDefined()
+    expect((await ui.findAll({ type: 'Text' })).some(found => found.text.includes('已关联当前 session'))).toBe(true)
+    // the line above the prompt is there from now on
+    const band = await $.ui.mount(BAND)
+    expect((await band.find({ key: 'open' }))?.text).toContain('主题')
+    await band.unmount()
+
+    // One not named either has no transcript at all yet. It is linked by its id, and there is
+    // nothing to copy until it has one.
+    become(w, 's9', '/work/a', 0)
+    await ui.press({ key: 'back' })
+    await ui.press({ key: `card:${id}` })
+    await ui.press({ key: 'link' })
+    expect(boardOf(w).cards[0]!.sessions.map(s => s.id)).toEqual(['s0', 's9'])
+    expect(boardOf(w).cards[0]!.sessions[1]!.name).toBeUndefined()
+    expect(w.get(`${ROOT}/sessions/s9.jsonl`)).toBeUndefined()
+    // once something was sent in it, the copy is made when it ends
+    w.put(transcriptOf('/work/a', 's9'), '{"type":"user","message":{"content":"第一句"}}')
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 's9', resume: { id: 's9' } })
+    expect(w.get(`${ROOT}/sessions/s9.jsonl`)).toBeDefined()
+
+    // From another window, a session nothing was ever sent in has nothing to go back to, and says so.
+    become(w, 's8', '/work/a', 0)
+    await ui.press({ key: 'back' })
+    await ui.press({ key: `card:${id}` })
+    await ui.press({ key: 'link' })
+    become(w, 's1')
+    await ui.press({ key: 'back' })
+    await ui.press({ key: `card:${id}` })
+    await ui.press({ key: 'go:s8' })
+    expect(w.loads).toEqual([])
+    expect((await ui.findAll({ type: 'Text' })).some(found => found.text.includes('没有可以回去的记录'))).toBe(true)
     await ui.unmount()
   })
 

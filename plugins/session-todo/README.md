@@ -37,14 +37,15 @@ Needs Claude Code 2.1.358 or later in the terminal: that is the version it was b
 
 `/todo` can be typed while Claude is answering.
 
-Once a session is linked to a topic, two lines stay above its prompt: the topic's title, and the first line of what comes next. Press the title to open the board on that topic; press it again to close it.
+Once a session is linked to a topic, two lines stay above its prompt: the topic's title, and the first line of what comes next. Press the title to open the board: it opens on the list, with that topic's row brought into view; press it again to close it.
 
 ## The board
 
 The list is one order for all your projects, and shows `All projects` until you choose `Only <project>`: the topics of the project this window belongs to.
 
-- **Add.** Type a title in the field at the top and press Enter. A topic made in a session that belongs to no topic yet takes that session and starts as `Doing`; any other starts as `To do` with no session. A session Claude has not answered in yet is not taken: it has no conversation to come back to.
-- **Reorder.** Drag the `::` at a card's left. In `Only <project>` the cards of other projects are not on screen but keep their places: only the card you drag moves, and it lands against the card you dragged it past.
+- **Colours.** The card this window's session belongs to is drawn bold in the accent colour; a card with a session open in another window is drawn bold in a second colour, kept up to date about every 5 seconds. A line under the list says which is which. Done cards keep their dim look.
+- **Add.** Type a title in the field at the top and press Enter. A topic made in a session that belongs to no topic yet takes that session and starts as `Doing`; any other starts as `To do` with no session. A session Claude has not answered in yet is not taken by itself: a window opened to note a few topics down is not where any of them is worked on. To attach a session you have just opened, open the card and press `Link this session`.
+- **Reorder.** Drag the `::` at a card's left. In `Only <project>` the cards of other projects are not on screen but keep their places: only the card you drag moves, and it lands against the card you dragged it past. Done cards, once unfolded, have a column of `::` of their own and are reordered among themselves. The order changes only when: a new topic goes to the top; you drag, or press `Up` or `Down` in a card; a topic is marked done (it folds into the done ones) or brought back (to the place it had); a card is deleted. Nothing is ever sorted by itself.
 - **Done.** Topics marked `Done` fold into a `[+] Done N` line under the list. They are not deleted.
 
 The footer says how many sessions are backed up and how much room they take.
@@ -54,11 +55,11 @@ The footer says how many sessions are backed up and how much room they take.
 Press a card to open it.
 
 - **Status**: `To do`, `Doing`, `Done`.
-- **Purpose**, **Where it stands** and **What comes next**: three fields of free text. The first says what the card is for, and may stay empty. A field that holds text has a `Clear` beside its name; pressed by mistake, `Undo clear` in the same place brings the text back (until you type something else there or leave the card). Enter saves, a backslash and then Enter (or alt+Enter) starts a new line; what you type is also saved by itself a moment after you stop. A field grows with its text, up to 24 rows, so what you wrote is not left out of sight below it.
+- **Purpose**, **Where it stands** and **What comes next**: three fields of free text. The first says what the card is for, and may stay empty. A field that holds text has a `Clear` beside its name; pressed by mistake, `Undo clear` in the same place brings the text back (until you type something else there or leave the card). Enter saves, a backslash and then Enter (or alt+Enter) starts a new line; what you type is also saved by itself a moment after you stop. While you are not typing in one, each of the three is drawn as its text, whole however long, and a long card scrolls; a press on the text makes it the field to type in. While typed in, a field takes a third of the pane's height at most and a longer text scrolls inside it with the cursor (the terminal's rule for a field in a pane). The line breaks a paste brings are kept as one kind.
 - **Sessions**: every session linked to the topic, by name, with its project's folder and when it was linked. A session's project is the folder Claude Code keeps its transcript under (the one it was started in, or last sent to with `/cd`), not a folder its shell later went into with `cd`. The name is the one `/rename` gave it, else the title Claude Code gave it, else its first prompt. The session this window is in is marked `here`; one that another window has open is marked `open elsewhere`.
-- **Link this session** attaches the session you are in. A session belongs to one topic at most, so it leaves any other.
+- **Link this session** attaches the session you are in. A session belongs to one topic at most, so it leaves any other. A session just opened, with nothing sent in it yet, can be linked too: to have the card show its name, `/rename` it first (a later name is picked up when the card is opened). One neither sent to nor renamed has no transcript yet, so no other window can go to it until its first prompt is sent.
 - **Put "next" in the prompt** copies what comes next into the prompt, for a new session that carries on.
-- **Order**: the stretch of the list around this card, two cards on each side, with `Up` and `Down`. The two buttons stay where they are while the list turns under them.
+- **Order**: the stretch of the list around this card, two cards on each side, with `Up` and `Down`. The two buttons stay where they are while the list turns under them. A done card moves among the done ones.
 - **Delete** asks first.
 
 A session made by `/clear` or a fork has a new id and is not linked by itself: press `Link this session` in it.
@@ -90,7 +91,7 @@ A mod is code that runs with your permissions, so here is everything this one to
 - **One kind of process**: it sets the modification time of a transcript it put back to now, with `powershell.exe` on Windows and `touch` elsewhere. It runs only when a transcript the cleanup took is restored, or a session already due for cleanup is let go, because a mod's file calls cannot set that time.
 - **Its own folder**, `session-todo/` in the Claude Code configuration folder (`~/.claude` unless you moved it): `board.json`, the board; `board.prev.json`, the last board that read well; `sessions/<id>.jsonl`, the copies of linked sessions' transcripts. `board.json` is plain JSON you can read and back up. If it cannot be parsed, the board says so and the mod never writes over it.
 - **Transcripts of linked sessions**, under `projects/` in the same folder. It reads their ends to find a session's name and copies them whole into its folder. It writes one only to put back a transcript the cleanup removed, and only at the path Claude Code itself uses for that session.
-- **Claude Code's list of running sessions**, the small files under `sessions/` in the same folder. Read only, to mark a session that another window has open.
+- **Claude Code's list of running sessions**, the small files under `sessions/` in the same folder. Read only, to mark in the list and in a card the sessions other windows have open.
 - **One file it deletes that it made**: the empty conversation's transcript from going to another folder.
 - **The conversation in your window**, when you press `Go`: it is swapped (`$.session.load`), and for another folder the built-in `/cd` is run.
 - **Your prompt**, when you press `Put "next" in the prompt`. **Your clipboard**, when a resume command is copied.
